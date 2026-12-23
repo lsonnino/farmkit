@@ -1,9 +1,7 @@
 """Progress of a farm, from its folder alone: no user code needed (DESIGN.md, 10.3)."""
 from __future__ import annotations
 
-import os
-
-from .folder import FarmFolder, unit_name
+from .folder import FarmFolder
 
 SILENT_S = 90.0             # no heartbeat for this long: shown as "crashed?"
 
@@ -36,10 +34,10 @@ def status(folder: FarmFolder) -> dict:
         if s['alive']:
             for r in s['status'].get('running', []):
                 by_unit[(r['row'], r['index'])] = (n, r)
+    snap = folder.snapshot(folder.rows())
     for row in folder.rows():
-        done = {i for i in folder.done_in(row.id) if i < len(row)}
-        claims = folder.claims_in(row.id) - done
-        problems = {i: folder.problem(row.id, i) for i in folder.problems_in(row.id)}
+        done, claims, problems = snap[row.id]
+        claims = claims - done
         run_here = set()
         for i in claims:
             o = folder.claim_owner(row.id, i)

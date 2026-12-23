@@ -25,7 +25,8 @@ import os
 import re
 import socket
 import time
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
 
 from . import fs
@@ -43,6 +44,8 @@ ALL = 'ALL'                     # stop request for every server
 
 ROW_ORDERS = ('given',)         # more come with milestone 4 (DESIGN.md, 7.2)
 STARTS = ('sequential',)
+
+READERS = 16                    # parallel reads: on a busy shared volume each one waits long
 
 
 # ------------------------------------------------------------------------------ inputs
@@ -271,7 +274,8 @@ class FarmFolder:
     def claim_owner(self, rid: str, index: int) -> dict:
         return fs.read_owner(self.claim_path(rid, index))
 
-    def claim_is_dead(self, rid: str, index: int, idle_token: str | None = None):
+    def claim_is_dead(self, rid: str, index: int, idle_token: str | None = None,
+                      stale_s: float = fs.STALE_S):
         """``(claim token, dead)``. A claim is worth what its server's lock is worth: dead
         when that lock is stale, gone, or held under another token (the server restarted).
         ``idle_token``: the caller's own server token, for its claims that no worker of its
@@ -282,12 +286,18 @@ class FarmFolder:
         if idle_token is not None and o.get('server_token') == idle_token:
             return o.get('token'), True
         lock = self.p(SERVERS, f"{o.get('server', '?')}.lock")
+
+        def dead():
+            return fs.read_owner(lock, strict=True).get('token') != o.get('server_token') \
+                or fs.is_stale(lock, stale_s)
         try:
-            holder = fs.read_owner(lock, strict=True)
+            if not dead():
+                return o.get('token'), False
+            # Look again: a server that has just started may not be visible here yet.
+            fs.see_changes(self.p(SERVERS))
+            return o.get('token'), dead()
         except OSError:
             return o.get('token'), False        # the volume does not answer: not dead
-        dead = holder.get('token') != o.get('server_token') or fs.is_stale(lock)
-        return o.get('token'), dead
 
     # -- problems ------------------------------------------------------------------------ #
 
@@ -313,6 +323,38 @@ class FarmFolder:
 
     def problems_in(self, rid: str) -> set[int]:
         return _indices(self.p(PROBLEMS, rid), suffix='.json')
+
+    # -- everything at once ---------------------------------------------------------------- #
+
+    def snapshot(self, rows) -> dict:
+        """{row id: (done, claims, problems)}: two sets of indices, and {index: record}.
+
+        One listing per kind tells which rows have anything at all; only those are read,
+        several at a time. So the cost follows the rows being worked on, not all rows."""
+        def names(kind):
+            try:
+                return set(os.listdir(self.p(kind)))
+            except FileNotFoundError:
+                return set()
+        # Claims before done markers: a unit finished in between then looks taken, not free.
+        claims_of, done_of, problems_of = names(CLAIMS), names(DONE), names(PROBLEMS)
+
+        def read(row):
+            rid = row.id
+            claims = self.claims_in(rid) if rid in claims_of else set()
+            done = {i for i in self.done_in(rid) if i < len(row)} if rid in done_of else set()
+            problems = {i: self.problem(rid, i) for i in self.problems_in(rid)} \
+                if rid in problems_of else {}
+            return rid, (done, claims, problems)
+        some = claims_of | done_of | problems_of
+        out = {r.id: (set(), set(), {}) for r in rows if r.id not in some}
+        busy = [r for r in rows if r.id in some]
+        if len(busy) > 1:
+            with ThreadPoolExecutor(min(READERS, len(busy))) as pool:
+                out.update(pool.map(read, busy))
+        else:
+            out.update(map(read, busy))
+        return out
 
     # -- stop requests --------------------------------------------------------------------- #
 

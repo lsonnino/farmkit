@@ -236,6 +236,15 @@ Returns the current time, in seconds since the epoch, according to the volume ho
 - **Cost:** one create, one `stat` and one remove on the volume. Pass the result as `now=` to
   the functions of 4.5 to evaluate many folders against one reading.
 
+#### `see_changes(folder)`
+
+Makes this machine look at the real content of `folder` (created if missing) by changing it.
+NFS clients may remember for up to a minute which names exist in a folder; a look at a name
+following this call sees what other servers did. Best effort: use it to avoid the cost of a
+stale answer, not where a stale answer would be incorrect.
+
+- **Raises:** `OSError` from the file system.
+
 ### 4.3 Processes
 
 #### `identity()`
@@ -475,12 +484,11 @@ functions of this module hold no global state and are safe to call from several 
 - **Empty folders.** `create_owned` succeeds if an **empty** folder exists at `path`, because
   renaming a directory over an empty one is permitted. farmkit never leaves empty folders at
   owned paths; other code must not create them there.
-- **Heartbeat clock on NFS.** Ages assume that `touch` stamps `owner.json` with the volume's
-  clock, as file creation does. Linux NFS clients are believed to request the server's time
-  for this operation, but this has not yet been verified on the target volume. If it does not
-  hold, machines with skewed clocks would misjudge heartbeat ages by their clock difference.
-  `test_touch_uses_the_volume_clock` checks it, but only tells on a machine whose clock
-  differs from the volume's by more than a few seconds ([Testing](#7-testing)).
+- **Heartbeat clock.** Ages assume that `touch` stamps `owner.json` with the volume's clock,
+  as file creation does. This was verified on the target NFS volume (23 Dec 2026: server
+  1625 s ahead of the volume, heartbeat 0 s from it). On another kind of volume, check with
+  `test_touch_uses_the_volume_clock`, which only tells on a machine whose clock differs from
+  the volume's by more than a few seconds ([Testing](#7-testing)).
 - **Stalled holders.** A holder whose process is suspended or cut off from the volume for
   longer than `stale_s` loses its lock to another process without knowing it until it calls
   `lost()` or `still_mine()`. Code protected by a lock must be designed so that, in this rare

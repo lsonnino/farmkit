@@ -430,8 +430,19 @@ atomic.**
   farmkit) ages from its own modification time and can be taken over.
 - **Temporary names** are `<name>.<host>.<pid>.<8 hex>.tmp`, shortened with a hash when
   needed to stay within 255 bytes; clean-up removes only names of that form.
-- **Signing in again.** A master stalled long enough to lose its lock signs in again and
-  re-claims what its workers are still computing.
+- **After a stall.** A master that was frozen or cut off from the volume may have lost its
+  units to other servers although its own lock is intact, so it checks the claims of its
+  running units: every 30 s, and before anything else after a gap of half the stale limit
+  or an error of the volume. A unit that another server claimed is abandoned at once (its
+  worker is killed) and not counted as a failure. If its lock is gone too, it signs in
+  again and re-claims what its workers are computing; if another server took its name
+  meanwhile, it leaves. A failure is only ever counted by the holder of the claim.
+- **Stale views.** NFS clients remember for up to a minute which names exist. Before a
+  verdict that costs something (recomputing a unit that may be done, declaring a server
+  dead) farmkit changes the folder and looks again, which makes the client ask the volume.
+- **Few reads.** A refresh lists `claims/`, `done/` and `problems/` once, then reads only
+  the rows that have something there and are not finished, 16 at a time. Its cost follows
+  the rows being worked on, not the size of the farm.
 - **Abandoned claims** are looked for every minute, not only when there is nothing else to
   do, so a row does not wait for its last items until the whole farm is over.
 
@@ -654,13 +665,12 @@ volume (NFS), where the guarantees of section 8 actually matter. Tests must not 
 the volume's clock is this machine's (a 27 min difference was seen on real servers), nor that
 file operations are fast: set ages with `set_age` and wait for events, not for fixed times.
 
-Milestones, each with tests before the next. **Done: 1, 2** (22 Dec 2026). Milestone 2
-already frees the claims of servers that are gone (needed to restart after a crash);
-milestone 3 adds signing in again and tests with several servers.
+Milestones, each with tests before the next. **Done: 1, 2** (22 Dec 2026),
+**3** (23 Dec 2026; one farm on two real servers still to be run: `tests/two_servers.py`).
 
 1. `fs.py`: atomic files, owned folders, locks with heartbeat and takeover.
 2. One server, fixed workers, flat inputs: create, run, check, stop, detach, retries.
-3. Several servers: claims tied to server tokens, stale servers, takeover, signing in again.
+3. Several servers: claims tied to server tokens, stale servers, takeover, stalls.
    Tested with several masters on one machine (separate names) on a local folder.
 4. Rows: affinity, `previous`, order and start policies, `validate`, the done step.
 5. Automatic workers.

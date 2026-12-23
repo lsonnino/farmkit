@@ -1,7 +1,7 @@
 """The master: one per server. Schedules units onto workers, never runs user code itself
 (DESIGN.md, sections 5, 7 and 9).
 
-Milestone 2 scope: a fixed number of workers, items taken in the order given (rows one
+Scope so far (milestones 2, 3): a fixed number of workers, items taken in the order given (rows one
 after the other), retries with limits, runs-alone for units that killed two workers, the
 leave rules, stop (drain / now), signals, and freeing the claims of servers that are gone.
 """
@@ -40,6 +40,7 @@ class Timing:
     give_up_s: float = 900.0        # ... and how long such errors may last
     report_s: float = 0.5           # workers' report() throttle
     beat_s: float = fs.BEAT_S       # server lock heartbeat
+    stale_s: float = fs.STALE_S     # a server without heartbeat for this long is gone
 
     @classmethod
     def of(cls, overrides: dict | None) -> 'Timing':
@@ -64,6 +65,11 @@ class WorkerHandle:
 
 def _fmt_unit(row: RowSpec, index: int) -> str:
     return row.name if len(row) == 1 else f'{row.name}[{index}]'
+
+
+def _clock() -> float:
+    """Seconds, also counting the time this machine was suspended."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
 def _last_line(text: str) -> str:
@@ -98,7 +104,7 @@ class Server:
         self.max_errors = settings['limits']['max_errors']
         self.max_deaths = settings['limits']['max_deaths']
         self.args = folder.args()
-        self.lock = folder.server_lock(name, beat_s=self.t.beat_s)
+        self.lock = folder.server_lock(name, beat_s=self.t.beat_s, stale_s=self.t.stale_s)
         self.ctx = mp.get_context('spawn')
         self.workers: list[WorkerHandle] = []
         self.next_id = 0
@@ -182,12 +188,11 @@ class Server:
         """Re-read done markers, claims and problems (what the other servers did)."""
         if self.refreshed is not None and time.monotonic() - self.refreshed < max_age:
             return
-        for row in self.rows:
-            # Claims before done markers: a unit finished in between then looks taken.
-            self.claimed[row.id] = self.folder.claims_in(row.id)
-            self.done[row.id] = {i for i in self.folder.done_in(row.id) if i < len(row)}
-            self.problems[row.id] = {i: self.folder.problem(row.id, i)
-                                     for i in self.folder.problems_in(row.id)}
+        # A finished row stays finished: no need to look at it again.
+        rows = [r for r in self.rows if len(self.done.get(r.id, ())) < len(r)]
+        for rid, (done, claims, problems) in self.folder.snapshot(rows).items():
+            self.done[rid] = done | self.done.get(rid, set())   # (ours may not show yet)
+            self.claimed[rid], self.problems[rid] = claims, problems
         self.refreshed = time.monotonic()
 
     def given_up(self, problem: dict) -> bool:
@@ -240,12 +245,20 @@ class Server:
         """Steps until done. An error of the shared volume interrupts one step only; it is
         tried again for up to give_up_s (claims it left are found by free_abandoned)."""
         troubled_since = None
+        last_step = _clock()
         while True:
             try:
+                now = _clock()
+                if now - last_step > self.t.stale_s / 2:
+                    log.warning('WARNING: this server was stalled for %.0f s; checking its claims',
+                                now - last_step)
+                    self.last.pop('lock', None)         # before anything else in this step
+                last_step = now
                 rc = self.step()
                 troubled_since = None
             except OSError as e:
                 rc = None
+                self.last.pop('lock', None)     # the others may have given us up meanwhile
                 if _disk_full(e):
                     self.leave('the disk is full (' + str(e) + ')')
                 elif troubled_since is None:
@@ -258,6 +271,8 @@ class Server:
                 return rc
 
     def step(self):
+        if self.due('lock', self.t.lock_s):
+            self.keep_claims()
         if self.signals or self.failure or self.due('stop', self.t.stop_s):
             self.check_stop()
         if self.stopping == 'now':
@@ -265,12 +280,6 @@ class Server:
             return 1
         if self.stopping and not self.busy() and not self.starting():
             return 1 if self.failure else 0
-        if self.due('lock', self.t.lock_s) and self.lock.lost():
-            # (milestone 3: sign in again; until then, the safe way out)
-            self.failure = 'this server lost its lock (it did not respond for too long)'
-            log.error('ERROR: %s; stopping now', self.failure)
-            self.stopping = 'now'
-            return None
         if not self.stopping and self.due('abandoned', self.t.abandoned_s):
             self.free_abandoned()
         if not self.stopping:
@@ -283,6 +292,49 @@ class Server:
         if self.due('status', self.t.status_s):
             self.write_status()
         return rc
+
+    def keep_claims(self) -> None:
+        """If this server did not respond for so long that the others gave it up (frozen,
+        or cut off from the volume), they may have taken its units, or its name. Sign in
+        again if needed, and give up what somebody else is computing by now."""
+        new = False
+        if self.lock.lost():
+            log.warning('WARNING: this server lost its lock (it did not respond for too long); '
+                        'signing in again')
+            self.lock.release()
+            if not self.lock.try_acquire():
+                self.failure = f'another server named {self.name} has started meanwhile'
+                self.stopping = 'now'
+                log.error('ERROR: %s; stopping now', self.failure)
+                return
+            new = True
+        for w in self.busy():
+            row, index, token = w.unit
+            owner = fs.read_owner(self.folder.claim_path(row.id, index), strict=True)
+            if owner.get('token') == token:
+                if not new:
+                    continue
+                self.folder.unclaim(row.id, index, token)   # it names our old lock
+            elif owner and owner.get('server_token') == self.lock.token:
+                w.unit = (row, index, owner['token'])       # ours: an error cut this short before
+                continue
+            elif owner:
+                self.abandon(w, f'{owner.get("server", "another server")} took it over')
+                continue
+            token = self.take(row, index, w.alone)
+            if token:
+                w.unit = (row, index, token)
+            else:
+                self.abandon(w, 'another server took it over')
+
+    def abandon(self, w: WorkerHandle, why: str) -> None:
+        """Stop computing a unit, without counting a failure."""
+        row, index, token = w.unit
+        self.kill(w)
+        self.workers.remove(w)
+        if self.folder.unclaim(row.id, index, token):
+            self.claimed[row.id].discard(index)
+        log.info('released %s (%s)', _fmt_unit(row, index), why)
 
     def check_stop(self):
         req = self.folder.stop_request(self.name, self.since)
@@ -340,14 +392,25 @@ class Server:
     def idle(self):
         return [w for w in self.workers if w.ready and not w.unit]
 
-    def take(self, row: RowSpec, index: int) -> str | None:
-        """Claim a unit; None if somebody has it or it turns out to be done already."""
+    def take(self, row: RowSpec, index: int, alone: bool = False) -> str | None:
+        """Claim a unit; None if somebody has it, or if it turns out to be done, given up or
+        (unless ``alone``) to be run alone by now."""
         self.claimed[row.id].add(index)     # by us, or (if this fails) by somebody else
+        if os.path.exists(self.folder.claim_path(row.id, index)):
+            return None                     # (cheaper than trying)
         token = self.folder.claim(row.id, index, self.name, self.lock.token)
         if token is None:
             return None
-        if self.folder.is_done(row.id, index):          # our view may be a few seconds old
+        # Our view may be old: look again, now that nobody else can be computing it.
+        fs.see_changes(os.path.dirname(self.folder.done_path(row.id, index)))
+        if self.folder.is_done(row.id, index):
             self.done[row.id].add(index)
+            self.drop(row, index, token)
+            return None
+        p = self.folder.problem(row.id, index)          # (the same: failures elsewhere)
+        if p:
+            self.problems[row.id][index] = p
+        if self.given_up(p) or (self.runs_alone(p) and not alone):
             self.drop(row, index, token)
             return None
         return token
@@ -384,7 +447,7 @@ class Server:
         if self.busy() or self.has_free('now') or self.has_free('later'):
             return False
         for row, i in self.free('alone'):       # nothing else left: one at a time, alone
-            token = self.take(row, i)
+            token = self.take(row, i, alone=True)
             if token:
                 for x in self.idle():
                     if x is not w:
@@ -446,11 +509,7 @@ class Server:
         """Abandon the running units (stop now): released, not counted as failures."""
         for w in list(self.workers):
             if w.unit:
-                row, index, token = w.unit
-                self.kill(w)
-                self.drop(row, index, token)
-                log.info('released %s (%s)', _fmt_unit(row, index), why)
-                self.workers.remove(w)
+                self.abandon(w, why)
 
     def free_abandoned(self) -> None:
         """Free the claims of servers that are gone, and our own claims that no worker
@@ -461,7 +520,8 @@ class Server:
             for i in sorted(self.claimed[row.id]):
                 if (row.id, i) in mine or i in self.done[row.id]:
                     continue
-                token, dead = self.folder.claim_is_dead(row.id, i, idle_token=self.lock.token)
+                token, dead = self.folder.claim_is_dead(row.id, i, idle_token=self.lock.token,
+                                                       stale_s=self.t.stale_s)
                 if dead and self.folder.unclaim(row.id, i, token):
                     self.claimed[row.id].discard(i)
                     log.info('took over %s from a server that is gone', _fmt_unit(row, i))
@@ -520,6 +580,8 @@ class Server:
             s['seconds'] = round(s['seconds'] + seconds, 3)
         elif outcome == 'full':
             self.leave(f'the disk is full ({_last_line(text)})')
+        elif self.folder.claim_owner(row.id, index).get('token') != token:
+            log.info('%s failed here, but another server took it over: not counted', what)
         else:
             self.bad += 1
             self.failed_here.add((row.id, index))
@@ -546,6 +608,10 @@ class Server:
         if not w.unit:
             return                              # (idle: nothing lost)
         row, index, token = w.unit
+        if self.folder.claim_owner(row.id, index).get('token') != token:
+            log.info('a worker died on %s (%s), which another server took over: not counted',
+                     _fmt_unit(row, index), why)
+            return
         p = self.count(row, index, 'deaths', f'a worker died ({why})')
         self.drop(row, index, token)
         fate = ('given up' if self.given_up(p) else

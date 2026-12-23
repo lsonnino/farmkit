@@ -139,6 +139,19 @@ def fs_now(folder: str) -> float:
             os.remove(probe)
 
 
+def see_changes(folder: str) -> None:
+    """Make this machine look at the real content of ``folder``, creating it if needed.
+
+    NFS clients remember for up to a minute which names exist in a folder, and which do
+    not. Changing the folder from here makes the client drop what it remembers, so that a
+    following look at a name in it sees what other servers did. Best effort: use it where a
+    stale answer costs something, not where it would be wrong."""
+    try:
+        fs_now(folder)
+    except FileNotFoundError:
+        os.makedirs(folder, exist_ok=True)
+
+
 # ------------------------------------------------------------------------------ processes
 def pid_namespace() -> str:
     """Identifies the set of pids this process can see ('' if unknown): a pid only means
