@@ -479,7 +479,8 @@ functions of this module hold no global state and are safe to call from several 
   clock, as file creation does. Linux NFS clients are believed to request the server's time
   for this operation, but this has not yet been verified on the target volume. If it does not
   hold, machines with skewed clocks would misjudge heartbeat ages by their clock difference.
-  Run the test suite on the volume to check ([Testing](#7-testing)).
+  `test_touch_uses_the_volume_clock` checks it, but only tells on a machine whose clock
+  differs from the volume's by more than a few seconds ([Testing](#7-testing)).
 - **Stalled holders.** A holder whose process is suspended or cut off from the volume for
   longer than `stale_s` loses its lock to another process without knowing it until it calls
   `lost()` or `still_mine()`. Code protected by a lock must be designed so that, in this rare
@@ -506,6 +507,10 @@ deployment:
 ```bash
 FARMKIT_TEST_DIR=/path/on/nfs/farmkit-test python3 -m unittest -v
 ```
+
+The tests do not compare the volume's clock with the machine's and wait for events rather
+than fixed times, so they also hold on a busy volume whose clock is minutes away; they then
+take several minutes.
 
 Coverage includes: concurrent writers never exposing partial files; exactly one winner in
 races between processes to create the same owned folder; mutual exclusion of `DirLock`

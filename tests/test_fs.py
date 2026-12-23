@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from farmkit import fs
-from tests.helpers import CTX, FolderTest, foreign_owned, run_procs, set_age
+from tests.helpers import CTX, FolderTest, foreign_owned, run_procs, set_age, set_mtime_age
 
 
 # ------------------------------------------------------------------ process bodies (spawn)
@@ -50,12 +50,13 @@ def _hold_forever(lock_path, ready):
     time.sleep(600)
 
 
-def _chaos(lock_path, marker, until, count_file):
+def _chaos(lock_path, marker, stop, rounds):
     """Take and release the lock in a loop. Inside, check that no other live process is
-    inside (a marker file naming the holder). Exit 3 if two live holders ever overlap."""
-    n = 0
-    while time.time() < until:
-        with fs.DirLock(lock_path, stale_s=30, beat_s=0.05, poll_s=0.005):
+    inside (a marker file naming the holder). Exit 3 if two live holders ever overlap.
+    ``stop``, ``rounds``: shared memory without a lock (a killed process could keep one);
+    ``rounds`` is only changed inside the DirLock."""
+    while not stop.value:
+        with fs.DirLock(lock_path, stale_s=60, beat_s=0.5, poll_s=0.005):
             try:
                 fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
@@ -69,8 +70,7 @@ def _chaos(lock_path, marker, until, count_file):
             os.close(fd)
             time.sleep(random.uniform(0.001, 0.02))
             os.remove(marker)
-            n += 1
-    fs.write_json(count_file, n)
+            rounds.value += 1
 
 
 def _take_over(lock_path, barrier, results, hold_s):
@@ -149,9 +149,27 @@ class AtomicFiles(FolderTest):
 # ------------------------------------------------------------------ clock and processes
 class ClockAndProcesses(FolderTest):
     def test_fs_now_is_close_and_clean(self):
-        now = fs.fs_now(self.dir)
-        self.assertLess(abs(now - time.time()), 5)      # local volume: same clock
+        a = fs.fs_now(self.dir)
+        time.sleep(1.1)
+        b = fs.fs_now(self.dir)
+        self.assertGreater(b, a)                        # (not compared with time.time(): a
+        self.assertLess(b - a, 60)                      # volume may be minutes away from it)
         self.assertEqual(os.listdir(self.dir), [])
+
+    def test_touch_uses_the_volume_clock(self):
+        """Heartbeats must be stamped by the volume, as new files are: otherwise servers
+        whose clocks differ misjudge each other. Only meaningful on a shared volume whose
+        clock differs from this machine's; the message gives the numbers."""
+        path = self.p('c')
+        fs.create_owned(path)
+        before = fs.fs_now(self.dir)
+        fs.touch(path)
+        beat = os.stat(os.path.join(path, fs.OWNER)).st_mtime
+        after = fs.fs_now(self.dir)
+        msg = (f'volume clock {before:.1f}..{after:.1f}, heartbeat {beat:.1f}, '
+               f'this machine {time.time():.1f}')
+        self.assertGreaterEqual(beat, before - 2, msg)
+        self.assertLessEqual(beat, after + 2, msg)
 
     def test_identity(self):
         me = fs.identity()
@@ -225,8 +243,7 @@ class OwnedFolders(FolderTest):
         fs.create_owned(path)
         self.assertLess(fs.heartbeat_age(path), 5)
         self.assertFalse(fs.is_stale(path, stale_s=60))
-        old = time.time() - 120
-        os.utime(os.path.join(path, fs.OWNER), (old, old))
+        set_age(path, 120)
         self.assertGreater(fs.heartbeat_age(path), 100)
         self.assertTrue(fs.is_stale(path, stale_s=60))
         fs.touch(path)
@@ -262,8 +279,7 @@ class OwnedFolders(FolderTest):
         path = self.p('o')
         os.makedirs(os.path.join(path, 'junk'))         # not made by create_owned
         self.assertFalse(fs.is_stale(path, stale_s=60))
-        t = time.time() - 120
-        os.utime(path, (t, t))
+        set_mtime_age(path, 120)
         self.assertTrue(fs.is_stale(path, stale_s=60))
         lock = fs.DirLock(path, stale_s=60, beat_s=1)
         self.assertTrue(lock.try_acquire())             # so it cannot block a lock forever
@@ -300,9 +316,8 @@ class OwnedFolders(FolderTest):
         for f in (old, young, keep, user):
             open(f, 'w').close()
         os.makedirs(os.path.join(olddir, 'inside'))
-        t = time.time() - 1000
-        os.utime(old, (t, t))
-        os.utime(olddir, (t, t))
+        set_mtime_age(old, 1000)
+        set_mtime_age(olddir, 1000)
         self.assertEqual(fs.remove_dead_tmp(self.dir, min_age_s=300), 2)
         self.assertEqual(sorted(os.listdir(self.dir)),
                          sorted(['real.json', 'notes.tmp', os.path.basename(young)]))
@@ -345,12 +360,13 @@ class Locks(FolderTest):
         self.assertEqual(sorted(os.listdir(self.dir)), ['counter'])
 
     def test_heartbeat_keeps_it_fresh(self):
-        lock = fs.DirLock(self.p('hb'), stale_s=2, beat_s=0.05)
+        lock = fs.DirLock(self.p('hb'), stale_s=60, beat_s=0.05)
         with lock:
-            old = time.time() - 100
-            os.utime(os.path.join(lock.path, fs.OWNER), (old, old))
-            time.sleep(0.4)
-            self.assertLess(fs.heartbeat_age(lock.path), 1)
+            set_age(lock.path, 100)
+            end = time.monotonic() + 30
+            while fs.heartbeat_age(lock.path) > 50 and time.monotonic() < end:
+                time.sleep(0.05)
+            self.assertLess(fs.heartbeat_age(lock.path), 50)
             self.assertFalse(lock.is_stale())
 
     def test_extra_fields(self):
@@ -395,9 +411,8 @@ class Locks(FolderTest):
         other = foreign_owned(path)
         self.assertTrue(a.lost())
         self.assertFalse(a.still_mine())
-        old = time.time() - 100
-        os.utime(os.path.join(path, fs.OWNER), (old, old))
-        time.sleep(0.3)                                 # a's heartbeat must not touch it
+        set_age(path, 100)
+        time.sleep(0.5)                                 # a's heartbeat must not touch it
         self.assertGreater(fs.heartbeat_age(path), 50)
         a.release()                                     # nor its release remove it
         self.assertEqual(fs.read_owner(path)['token'], other)
@@ -456,8 +471,8 @@ class Locks(FolderTest):
             os.kill(holder.pid, signal.SIGKILL)
             holder.join()
             t = time.monotonic()
-            lock.acquire(timeout=10)
-            self.assertLess(time.monotonic() - t, 3)    # dead pid here: no 5-minute wait
+            lock.acquire(timeout=60)
+            self.assertLess(time.monotonic() - t, 60)   # dead pid here: no 5-minute wait
             lock.release()
         finally:
             if holder.is_alive():
@@ -467,33 +482,39 @@ class Locks(FolderTest):
         """Processes take the lock in a loop; some are killed with SIGKILL, holding it or
         not, and replaced. Never two live holders at once, and the work goes on."""
         lock_path, marker = self.p('lock'), self.p('inside')
-        until = time.time() + 6
-        procs, n = [], 0
+        stop, rounds = CTX.RawValue('i', 0), CTX.RawValue('i', 0)
+        procs = []
 
         def start():
-            nonlocal n
-            n += 1
-            proc = CTX.Process(target=_chaos, args=(lock_path, marker, until, self.p(f'count{n}')))
+            proc = CTX.Process(target=_chaos, args=(lock_path, marker, stop, rounds))
             proc.start()
             procs.append(proc)
         for _ in range(4):
             start()
-        killed = 0
-        while time.time() < until - 1.5:
-            time.sleep(0.4)
-            victim = random.choice([p for p in procs if p.is_alive()])
-            os.kill(victim.pid, signal.SIGKILL)
+        # Paced by progress, not by time: a busy shared volume can be 100 times slower.
+        killed, deadline = 0, time.monotonic() + 150
+        while killed < 10 and time.monotonic() < deadline:
+            goal = rounds.value + 3
+            while rounds.value < goal and time.monotonic() < deadline \
+                    and not any(p.exitcode == 3 for p in procs):
+                time.sleep(0.01)
+            time.sleep(random.uniform(0, 0.05))         # anywhere in the cycle
+            alive = [p for p in procs if p.is_alive()]
+            if not alive:
+                break
+            os.kill(random.choice(alive).pid, signal.SIGKILL)
             killed += 1
             start()
+        stop.value = 1
         for p in procs:
-            p.join(30)
+            p.join(60)
         codes = [p.exitcode for p in procs]
         self.assertNotIn(3, codes, 'two live holders overlapped')
         self.assertTrue(all(c in (0, -signal.SIGKILL) for c in codes), codes)
-        done = sum(fs.read_json(self.p(f'count{i}'), 0) for i in range(1, n + 1))
-        self.assertGreater(killed, 5)
-        self.assertGreater(done, 100)               # it kept moving despite the kills
-        self.assertFalse(os.path.exists(lock_path + '.takeover'))
+        self.assertEqual(killed, 10, 'the lock stopped moving')
+        self.assertGreaterEqual(rounds.value, 30)       # it kept moving despite the kills
+        with fs.DirLock(lock_path, poll_s=0.02):        # and is usable afterwards
+            pass
 
     def test_beat_must_be_shorter_than_stale(self):
         with self.assertRaises(ValueError):

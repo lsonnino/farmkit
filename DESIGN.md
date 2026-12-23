@@ -650,7 +650,9 @@ farmkit/                 (the future repository)
 
 Tests: `python -m unittest -v` in this folder. They use a fresh folder under the system's
 temporary folder, or under `FARMKIT_TEST_DIR` if set: run them there on the real shared
-volume (NFS), where the guarantees of section 8 actually matter.
+volume (NFS), where the guarantees of section 8 actually matter. Tests must not assume that
+the volume's clock is this machine's (a 27 min difference was seen on real servers), nor that
+file operations are fast: set ages with `set_age` and wait for events, not for fixed times.
 
 Milestones, each with tests before the next. **Done: 1, 2** (22 Dec 2026). Milestone 2
 already frees the claims of servers that are gone (needed to restart after a crash);

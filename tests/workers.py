@@ -3,6 +3,7 @@
 Each item is a dict; keys select a behaviour, so one class covers many test cases:
   out      folder where the result goes (a file named after the item's 'id')
   sleep    seconds to sleep before finishing (reports progress while sleeping)
+  wait     do not finish before this file exists (reports 'waiting')
   fail     return 1;   raise: raise an exception;   bad: return something not 0/1
   die      kill own process (SIGKILL);   oom: raise MemoryError
   until    fail / die only while this file does not exist (to test retries succeeding)
@@ -36,6 +37,9 @@ class Echo(FarmWorker):
         while time.monotonic() < end:
             self.report(f'{end - time.monotonic():.1f} s left')
             time.sleep(min(0.05, max(0, end - time.monotonic())))
+        while item.get('wait') and not os.path.exists(item['wait']):
+            self.report('waiting')
+            time.sleep(0.05)
         if cond and item.get('die'):
             os.kill(os.getpid(), signal.SIGKILL)
         if cond and item.get('oom'):

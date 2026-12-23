@@ -59,7 +59,7 @@ class FarmTest(FolderTest):
         proc.start()
         return proc, path
 
-    def wait_for(self, cond, timeout=30, what='condition'):
+    def wait_for(self, cond, timeout=90, what='condition'):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             if cond():
@@ -227,61 +227,77 @@ class Failures(FarmTest):
 
 
 class Stopping(FarmTest):
+    # Items wait for a file ("go") instead of sleeping: the tests then do not depend on how
+    # fast the volume and the machine are.
+
+    def setUp(self):
+        super().setUp()
+        self.go = self.p('go')
+
+    def let_go(self):
+        open(self.go, 'w').close()
+
+    def wait_running(self, farm, n):
+        self.wait_for(lambda: farm.status()['groups']['']['running'] == n, 90, f'{n} running')
+
+    def wait_stopping(self, farm):
+        self.wait_for(lambda: any(s['status'].get('state') == 'stopping'
+                                  for s in farm.folder.servers().values()), 60, 'stopping')
+
     def test_stop_drains_then_resumes(self):
-        farm = self.create(self.items(8, sleep=1.0))
+        farm = self.create(self.items(6, wait=self.go))
         proc, res = self.serve(workers=2)
-        self.wait_for(lambda: farm.status()['groups']['']['running'] == 2, what='2 running')
-        asked = farm.stop()
-        self.assertEqual(len(asked), 1)                         # the one server running
-        proc.join(30)
+        self.wait_running(farm, 2)
+        self.assertEqual(len(farm.stop()), 1)                   # the one server running
+        self.wait_stopping(farm)
+        self.let_go()
+        proc.join(90)
         self.assertEqual(fs.read_json(res)['state'], 'stopped')
-        done = len(self.results())
-        self.assertGreaterEqual(done, 2)                        # the running ones finished
-        self.assertLess(done, 8)
+        self.assertEqual(len(self.results()), 2)                # exactly the running ones
         self.assertEqual(self.claims_left(), [])
         self.assertEqual(farm.run(Echo, workers=3, _timing=FAST).code, 0)
-        self.assertEqual(len(self.results()), 8)
+        self.assertEqual(len(self.results()), 6)
 
     def test_stop_now_releases_without_counting(self):
-        farm = self.create(self.items(3, sleep=30))
+        farm = self.create(self.items(3, wait=self.go))         # (never let go)
         proc, res = self.serve(workers=3)
-        self.wait_for(lambda: farm.status()['groups']['']['running'] == 3, what='3 running')
-        t = time.monotonic()
-        farm.stop(now=True, wait=True, timeout=20)
-        proc.join(20)
-        self.assertLess(time.monotonic() - t, 15)
+        self.wait_running(farm, 3)
+        farm.stop(now=True, wait=True, timeout=90)
+        proc.join(90)
         self.assertEqual(fs.read_json(res)['state'], 'stopped')
         self.assertEqual(self.results(), [])
         self.assertEqual(self.claims_left(), [])
         self.assertEqual([self.problem(f'i{k}') for k in range(3)], [{}, {}, {}])
 
     def test_ctrl_c_once_drains_twice_stops_now(self):
-        farm = self.create(self.items(4, sleep=2.0))
+        farm = self.create(self.items(4, wait=self.go))
         proc, res = self.serve(workers=2)
-        self.wait_for(lambda: farm.status()['groups']['']['running'] == 2, what='2 running')
+        self.wait_running(farm, 2)
         os.kill(proc.pid, signal.SIGINT)                        # drain: the 2 running finish
-        proc.join(30)
+        self.wait_stopping(farm)
+        self.let_go()
+        proc.join(90)
         self.assertEqual(fs.read_json(res)['state'], 'stopped')
         self.assertEqual(len(self.results()), 2)
+        os.remove(self.go)
         proc, res = self.serve(workers=2)
-        self.wait_for(lambda: farm.status()['groups']['']['running'] == 2, what='2 running again')
+        self.wait_running(farm, 2)
         os.kill(proc.pid, signal.SIGINT)
-        time.sleep(0.3)
+        self.wait_stopping(farm)
         os.kill(proc.pid, signal.SIGINT)                        # now: abandoned
-        proc.join(15)
+        proc.join(90)
         self.assertEqual(fs.read_json(res)['state'], 'stopped')
         self.assertEqual(len(self.results()), 2)
         self.assertEqual(self.claims_left(), [])
 
     def test_report_shows_in_status(self):
-        farm = self.create(self.items(1, sleep=4))
-        proc, res = self.serve(workers=1)
-        self.wait_for(lambda: any(r['report'] for r in farm.status()['running']), what='a report')
-        r = farm.status()['running'][0]
-        self.assertTrue(r['report'].endswith('s left'))
-        self.assertIn('s left', farm.check(running=True, file=self.null))
+        farm = self.create(self.items(1, wait=self.go))
+        proc, _res = self.serve(workers=1)
+        self.wait_for(lambda: any(r['report'] == 'waiting' for r in farm.status()['running']),
+                      90, 'a report')
+        self.assertIn('waiting', farm.check(running=True, file=self.null))
         farm.stop(now=True)
-        proc.join(20)
+        proc.join(90)
 
 
 class Crashes(FarmTest):
@@ -294,7 +310,7 @@ class Crashes(FarmTest):
             child = int(f.read())
         os.kill(proc.pid, signal.SIGKILL)
         proc.join()
-        self.wait_for(lambda: not fs.pid_alive(child), timeout=10, what='the child to die')
+        self.wait_for(lambda: not fs.pid_alive(child), timeout=60, what='the child to die')
 
     def test_children_left_by_run_die_with_the_worker(self):
         child_file = self.p('child.pid')
@@ -302,14 +318,16 @@ class Crashes(FarmTest):
         self.assertEqual(farm.run(Echo, workers=1, _timing=FAST).code, 0)
         with open(child_file) as f:
             child = int(f.read())
-        self.wait_for(lambda: not fs.pid_alive(child), timeout=10, what='the child to die')
+        self.wait_for(lambda: not fs.pid_alive(child), timeout=60, what='the child to die')
 
     def test_restart_after_a_crash_takes_over(self):
-        farm = self.create(self.items(4, sleep=0.5))
+        go = self.p('go')
+        farm = self.create(self.items(4, wait=go))
         proc, _res = self.serve(workers=2)
         self.wait_for(lambda: farm.status()['groups']['']['running'] == 2, what='2 running')
         os.kill(proc.pid, signal.SIGKILL)
         proc.join()
+        open(go, 'w').close()
         self.assertTrue(self.claims_left())                     # left behind by the crash
         r = farm.run(Echo, workers=2, _timing=FAST)             # same name: dead pid, at once
         self.assertEqual(r.code, 0)
@@ -323,7 +341,7 @@ class Crashes(FarmTest):
         with self.assertRaises(RuntimeError):
             farm.run(Echo, workers=1, _timing=FAST)
         farm.stop(now=True)
-        proc.join(20)
+        proc.join(90)
 
     def test_waits_for_a_live_server_then_takes_over_when_it_dies(self):
         farm = self.create(self.items(2))
@@ -338,7 +356,7 @@ class Crashes(FarmTest):
         self.assertTrue(proc.is_alive())                        # waits for 'other'
         self.assertNotIn('i1', self.results())
         other.release()                                         # 'other' leaves without i1
-        proc.join(30)
+        proc.join(90)
         self.assertEqual(fs.read_json(res)['code'], 0)
         self.assertEqual(self.results(), ['i0', 'i1'])
 

@@ -47,7 +47,6 @@ def foreign_owned(path, age_s=0.0, **fields):
     """Make an owned folder that looks like it belongs to a process on another host, whose
     last heartbeat was ``age_s`` seconds ago. Returns its token."""
     import json
-    import time
     import uuid
     token = uuid.uuid4().hex
     os.makedirs(path)
@@ -59,8 +58,14 @@ def foreign_owned(path, age_s=0.0, **fields):
     return token
 
 
+def set_mtime_age(path, age_s):
+    """Pretend ``path`` was last modified ``age_s`` seconds ago, on the clock of its volume
+    (on a shared volume it can be minutes away from this machine's: never use time.time())."""
+    from farmkit import fs
+    t = fs.fs_now(os.path.dirname(path)) - age_s
+    os.utime(path, (t, t))
+
+
 def set_age(path, age_s):
     """Pretend the owned folder ``path`` was last touched ``age_s`` seconds ago."""
-    import time
-    t = time.time() - age_s
-    os.utime(os.path.join(path, 'owner.json'), (t, t))
+    set_mtime_age(os.path.join(path, 'owner.json'), age_s)
