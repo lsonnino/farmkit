@@ -1,7 +1,7 @@
 """Progress of a farm, from its folder alone: no user code needed (DESIGN.md, 10.3)."""
 from __future__ import annotations
 
-from .folder import FarmFolder
+from .folder import STEP, FarmFolder
 
 SILENT_S = 90.0             # no heartbeat for this long: shown as "crashed?"
 
@@ -28,6 +28,7 @@ def status(folder: FarmFolder) -> dict:
     def given_up(p):
         return p.get('errors', 0) >= max_e or p.get('deaths', 0) >= max_d
 
+    step = settings.get('done_step', False)
     groups, rows, running, failed = {}, [], [], []
     by_unit = {}                                    # (row, index) -> (server, status entry)
     for n, s in servers.items():
@@ -44,43 +45,63 @@ def status(folder: FarmFolder) -> dict:
             if o and live.get(o.get('server')) == o.get('server_token'):
                 run_here.add(i)
                 srv, entry = by_unit.get((row.name, i), (o.get('server'), {}))
-                running.append({'row': row.name, 'index': i, 'server': srv,
+                running.append({'row': row.name, 'index': _public(i), 'server': srv,
                                 'seconds': entry.get('seconds'), 'report': entry.get('report')})
         gave_up = {i for i, p in problems.items() if i not in done and given_up(p)}
         failing = {i for i, p in problems.items() if i not in done and i not in gave_up}
         for i in sorted(gave_up):
             p = problems[i]
-            failed.append({'row': row.name, 'index': i, 'last': p.get('last', ''),
+            failed.append({'row': row.name, 'index': _public(i), 'last': p.get('last', ''),
                            'errors': p.get('errors', 0), 'deaths': p.get('deaths', 0),
                            'server': p.get('server'), 'time': p.get('time'),
                            'path': folder.problem_path(row.id, i)})
+        state = 'done' if STEP in done else 'running' if STEP in run_here else \
+            'given up' if STEP in gave_up else 'blocked' if gave_up else 'waiting'
+        for x in (done, run_here, gave_up, failing):
+            x.discard(STEP)                         # (the counts below are about items)
         g = groups.setdefault(row.group or '', dict.fromkeys(
-            ('total', 'done', 'running', 'pending', 'retrying', 'given_up'), 0))
+            ('total', 'done', 'running', 'pending', 'retrying', 'given_up', 'steps',
+             'steps_done', 'cost_left'), 0))
         n = len(row)
+        g['steps'] += step
+        g['steps_done'] += step and state == 'done'
+        g['cost_left'] += sum(x.get('cost', 1.0) for i, x in enumerate(row.items)
+                              if i not in done and i not in gave_up)
         g['total'] += n
         g['done'] += len(done)
         g['running'] += len(run_here)
         g['given_up'] += len(gave_up)
         g['retrying'] += len(failing - run_here)
         g['pending'] += n - len(done) - len(run_here) - len(gave_up) - len(failing - run_here)
-        if len(done) < n:
+        if len(done) < n or (step and state != 'done'):
             rows.append({'name': row.name, 'group': row.group, 'items': n, 'done': len(done),
-                         'running': len(run_here), 'given_up': len(gave_up)})
-    # time left: average duration of finished units (all servers) x what is left / busy workers
+                         'running': len(run_here), 'given_up': len(gave_up),
+                         'step': state if step else None})
+    # time left: time per cost of finished items (all servers) x the cost left / busy workers
     stats = {}
     for s in servers.values():
         for grp, x in s['status'].get('stats', {}).items():
-            t = stats.setdefault(grp, [0, 0.0])
+            t = stats.setdefault(grp, [0, 0.0, 0.0])
             t[0] += x.get('units', 0)
             t[1] += x.get('seconds', 0.0)
+            t[2] += x.get('cost', 0.0)
     busy = len(running)
     for grp, g in groups.items():
-        units, seconds = stats.get(grp, (0, 0.0))
+        units, seconds, cost = stats.get(grp, (0, 0.0, 0.0))
         g['average_s'] = seconds / units if units else None
-        left = g['pending'] + g['running'] + g['retrying']
-        g['left_s'] = left * g['average_s'] / busy if busy and g['average_s'] else None
+        g['left_s'] = g['cost_left'] * seconds / cost / busy if busy and cost else None
     return {'folder': folder.path, 'settings': settings, 'groups': groups, 'rows': rows,
             'servers': servers, 'running': running, 'given_up': failed}
+
+
+def _public(index: int):
+    return 'done()' if index == STEP else index
+
+
+def _unit(st: dict, row: str, index) -> str:
+    if index == 'done()':
+        return f'{row} done()'
+    return row if _single(st, row) else f'{row}[{index}]'
 
 
 def report(st: dict, show_running: bool = False, show_failed: bool = False,
@@ -89,8 +110,9 @@ def report(st: dict, show_running: bool = False, show_failed: bool = False,
     out = [st['folder']]
     groups = st['groups']
     tot = {k: sum(g[k] for g in groups.values()) for k in
-           ('total', 'done', 'running', 'pending', 'retrying', 'given_up')}
-    if tot['done'] == tot['total']:
+           ('total', 'done', 'running', 'pending', 'retrying', 'given_up', 'steps', 'steps_done')}
+    finished = tot['done'] == tot['total'] and tot['steps_done'] == tot['steps']
+    if finished:
         out.append(f'\nAll {tot["total"]} units are done.')
     named = [k for k in groups if k]
     table = [('', 'done', 'running', 'pending', 'retrying', 'given up', 'per unit', 'time left')]
@@ -99,16 +121,16 @@ def report(st: dict, show_running: bool = False, show_failed: bool = False,
         table.append((name or 'all', f'{g["done"]}/{g["total"]}', g['running'] or '-',
                       g['pending'] or '-', g['retrying'] or '-', g['given_up'] or '-',
                       hms(g['average_s']), hms(g['left_s'])))
-    if tot['done'] < tot['total']:
+    if not finished:
         out.append('\nUnits')
         out += _table(table)
-        multi = [r for r in st['rows'] if r['items'] > 1]
+        multi = [r for r in st['rows'] if r['items'] > 1 or r['step']]
         if multi:
             out.append('\nRows not finished')
-            rt = [('', 'items done', 'running', 'given up')]
+            rt = [('', 'items done', 'running', 'given up') + (('done()',) if tot['steps'] else ())]
             for r in multi[:max_list]:
                 rt.append((r['name'], f'{r["done"]}/{r["items"]}', r['running'] or '-',
-                           r['given_up'] or '-'))
+                           r['given_up'] or '-') + ((r['step'],) if tot['steps'] else ()))
             out += _table(rt)
             if len(multi) > max_list:
                 out.append(f'  ... {len(multi) - max_list} more')
@@ -135,7 +157,7 @@ def report(st: dict, show_running: bool = False, show_failed: bool = False,
         out.append('\nRunning')
         rt = [('', 'server', 'for', 'progress')]
         for r in sorted(st['running'], key=lambda r: -(r['seconds'] or 0))[:max_list]:
-            unit = r['row'] if _single(st, r['row']) else f'{r["row"]}[{r["index"]}]'
+            unit = _unit(st, r['row'], r['index'])
             rt.append((unit, r['server'] or '?', hms(r['seconds']), r['report'] or ''))
         out += _table(rt)
 
@@ -144,12 +166,12 @@ def report(st: dict, show_running: bool = False, show_failed: bool = False,
         out.append(f'\nGIVEN UP: {len(failed)} (run(retry_failed=True) tries them again)')
         for f in failed[: len(failed) if show_failed else max_list]:
             lines = [x for x in f['last'].strip().splitlines() if x.strip()] or ['?']
-            unit = f['row'] if _single(st, f['row']) else f'{f["row"]}[{f["index"]}]'
+            unit = _unit(st, f['row'], f['index'])
             out.append(f'  {unit} on {f["server"]}, {f["time"]}: {lines[-1].strip()}')
             out.append(f'      details: {f["path"]}')
         if not show_failed and len(failed) > max_list:
             out.append(f'  ... {len(failed) - max_list} more')
-    if tot['done'] < tot['total'] and not any(s['alive'] for s in servers.values()):
+    if not finished and not any(s['alive'] for s in servers.values()):
         out.append('\nNothing is running: Farm(folder).run(Worker) continues.')
     return '\n'.join(out)
 

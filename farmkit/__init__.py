@@ -14,12 +14,12 @@
 See DESIGN.md for the design, docs/ for the reference.
 """
 __version__ = '0.1.0.dev0'
-PROTOCOL = 1        # version of the folder layout and claim rules; servers must agree
+PROTOCOL = 2        # version of the folder layout and claim rules; servers must agree
 
 from .fs import atomic_open                     # noqa: E402
 from .folder import Item, Row                   # noqa: E402
-from .worker import FarmWorker                  # noqa: E402
+from .worker import DoneRow, FarmWorker                  # noqa: E402
 from .farm import Farm, RunResult               # noqa: E402
 
-__all__ = ['Farm', 'FarmWorker', 'Item', 'Row', 'RunResult', 'atomic_open',
+__all__ = ['DoneRow', 'Farm', 'FarmWorker', 'Item', 'Row', 'RunResult', 'atomic_open',
            '__version__', 'PROTOCOL']

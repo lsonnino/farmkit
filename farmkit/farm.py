@@ -18,7 +18,7 @@ from .check import SILENT_S, report, status
 from .folder import LOGS, ROW_ORDERS, STARTS, FarmFolder, normalize_inputs, server_name
 from .master import Server, Timing
 from .memory import usable_cpus
-from .worker import check_worker_class, worker_class_name
+from .worker import check_worker_class, has_step, worker_class_name
 
 log = logging.getLogger('farmkit')
 
@@ -100,7 +100,12 @@ class Farm:
         args     JSON-serialisable keyword arguments for the worker's setup().
         version  files whose content the results depend on (recorded; checked from
                  milestone 6).
-        max_errors, max_deaths  failures of a unit before it is given up."""
+        max_errors, max_deaths  failures of a unit before it is given up.
+        row_order  which row first: "given", "smallest", "largest" (by total cost), or
+                 "few_first" (short rows first, longest first; then the others, smallest
+                 first).
+        start    where a worker starts in a row: "sequential" (first free item) or "spread"
+                 (away from the others: best when run() reuses the previous item's state)."""
         check_worker_class(worker)
         rows = normalize_inputs(inputs)
         args = dict(args or {})
@@ -111,16 +116,15 @@ class Farm:
         for name, v in (('max_errors', max_errors), ('max_deaths', max_deaths)):
             if not (isinstance(v, int) and v >= 1):
                 raise ValueError(f'{name} must be an integer >= 1, not {v!r}')
-        if row_order not in ROW_ORDERS:
-            _later(f'row_order={row_order!r}', 4)
-        if start not in STARTS:
-            _later(f'start={start!r}', 4)
+        for name, v, known in (('row_order', row_order, ROW_ORDERS), ('start', start, STARTS)):
+            if v not in known:
+                raise ValueError(f'{name} must be one of {", ".join(known)}, not {v!r}')
         settings = {
             'protocol': PROTOCOL, 'farmkit': __version__,
             'created': time.strftime('%Y-%m-%d %H:%M:%S'), 'host': socket.gethostname(),
             'worker': worker_class_name(worker),
             'limits': {'max_errors': max_errors, 'max_deaths': max_deaths},
-            'row_order': row_order, 'start': start,
+            'row_order': row_order, 'start': start, 'done_step': has_step(worker),
             'version': _version_record(version),
         }
         FarmFolder(folder).write_new(settings, args, rows)
@@ -147,6 +151,9 @@ class Farm:
         if not _same_class(self.settings['worker'], given):
             raise TypeError(f'this farm was created with worker {self.settings["worker"]}, '
                             f'not {given}')
+        if has_step(worker) != self.settings.get('done_step', False):
+            raise TypeError(f'{given} {"has" if has_step(worker) else "does not have"} a done() '
+                            f'method, unlike when this farm was created')
         if margin_gb is not None or max_workers is not None:
             _later('margin_gb / max_workers (automatic workers)', 5)
         if revalidate:

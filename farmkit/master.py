@@ -1,8 +1,8 @@
 """The master: one per server. Schedules units onto workers, never runs user code itself
 (DESIGN.md, sections 5, 7 and 9).
 
-Scope so far (milestones 2, 3): a fixed number of workers, items taken in the order given (rows one
-after the other), retries with limits, runs-alone for units that killed two workers, the
+Scope so far (milestones 2 to 4): a fixed number of workers, rows with affinity, order and
+start policies, validation and done steps, retries with limits, runs-alone for units that killed two workers, the
 leave rules, stop (drain / now), signals, and freeing the claims of servers that are gone.
 """
 from __future__ import annotations
@@ -19,12 +19,14 @@ from dataclasses import dataclass, field, fields
 from multiprocessing.connection import wait as mp_wait
 
 from . import fs
-from .folder import SERVERS, FarmFolder, RowSpec
+from .folder import SERVERS, STEP, FarmFolder, RowSpec
 from .worker import EXIT_NO_MEMORY, EXIT_SETUP, worker_main
 
 log = logging.getLogger('farmkit')
 
 LEAVE_AFTER = 5             # the first this many units all fail: something is wrong here
+ROW_AFTER = 5               # this many failures of one row in a row: leave it to the others
+FEW = 16                    # rows up to this long cannot use many workers ('few_first')
 
 
 @dataclass
@@ -40,6 +42,7 @@ class Timing:
     give_up_s: float = 900.0        # ... and how long such errors may last
     report_s: float = 0.5           # workers' report() throttle
     beat_s: float = fs.BEAT_S       # server lock heartbeat
+    recheck_s: float = 65.0         # look again at items that seem unusable (done step)
     stale_s: float = fs.STALE_S     # a server without heartbeat for this long is gone
 
     @classmethod
@@ -61,9 +64,23 @@ class WorkerHandle:
     since: float = 0.0              # when it got its unit (time.time())
     report: str | None = None
     alone: bool = False             # its unit runs with nothing else on this server
+    last: tuple | None = None       # (RowSpec, index) it finished last, whose state it holds
+
+
+def _order(rows: list, how: str) -> list:
+    """Rows in the order they are started (DESIGN.md, 7.2). Ties keep the order given."""
+    if how == 'smallest':
+        return sorted(rows, key=lambda r: r.cost)
+    if how == 'largest':
+        return sorted(rows, key=lambda r: -r.cost)
+    if how == 'few_first':
+        return sorted(rows, key=lambda r: (0, -r.cost) if len(r) <= FEW else (1, r.cost))
+    return list(rows)
 
 
 def _fmt_unit(row: RowSpec, index: int) -> str:
+    if index == STEP:
+        return f'{row.name} done()'
     return row.name if len(row) == 1 else f'{row.name}[{index}]'
 
 
@@ -103,6 +120,9 @@ class Server:
         settings = folder.settings()
         self.max_errors = settings['limits']['max_errors']
         self.max_deaths = settings['limits']['max_deaths']
+        self.row_order = settings.get('row_order', 'given')
+        self.start = settings.get('start', 'sequential')
+        self.has_step = settings.get('done_step', False)
         self.args = folder.args()
         self.lock = folder.server_lock(name, beat_s=self.t.beat_s, stale_s=self.t.stale_s)
         self.ctx = mp.get_context('spawn')
@@ -113,6 +133,8 @@ class Server:
         self.claimed: dict[str, set] = {}
         self.problems: dict[str, dict] = {}
         self.failed_here: set = set()   # (row id, index) of units that failed on this server
+        self.row_fails: dict[str, int] = {}     # failures in a row here, per row
+        self.left_rows: set = set()     # rows this server leaves to the others
         self.refreshed = None
         self.last = {}                  # chore -> time.monotonic() when last done
         self.since = None               # start, on the volume's clock
@@ -168,7 +190,7 @@ class Server:
             rows = [r for r in rows if any(fnmatch.fnmatchcase(r.name, pat) for pat in self.only)]
             if not rows:
                 raise ValueError(f'no row matches only={self.only}')
-        self.rows = rows
+        self.rows = _order(rows, self.row_order)
         self.refresh()
         if self.retry_failed:
             for row in rows:
@@ -178,7 +200,7 @@ class Server:
                         self.folder.clear_problem(row.id, i)
                         del self.problems[row.id][i]
         n_items = sum(len(r) for r in rows)
-        n_done = sum(len(self.done[r.id]) for r in rows)
+        n_done = sum(len(self.done[r.id] - {STEP}) for r in rows)
         log.info('server %s: %d worker(s) on %s; %d rows, %d of %d items done',
                  self.name, self.target, self.folder.path, len(rows), n_done, n_items)
 
@@ -189,10 +211,10 @@ class Server:
         if self.refreshed is not None and time.monotonic() - self.refreshed < max_age:
             return
         # A finished row stays finished: no need to look at it again.
-        rows = [r for r in self.rows if len(self.done.get(r.id, ())) < len(r)]
+        rows = [r for r in self.rows if len(self.done.get(r.id, ())) < len(r) + self.has_step]
         for rid, (done, claims, problems) in self.folder.snapshot(rows).items():
-            self.done[rid] = done | self.done.get(rid, set())   # (ours may not show yet)
-            self.claimed[rid], self.problems[rid] = claims, problems
+            # (not merged with what we knew: a done step may have found items unusable)
+            self.done[rid], self.claimed[rid], self.problems[rid] = done, claims, problems
         self.refreshed = time.monotonic()
 
     def given_up(self, problem: dict) -> bool:
@@ -208,23 +230,50 @@ class Server:
         return {(w.unit[0].id, w.unit[1]) for w in self.workers if w.unit}
 
     def free(self, kind: str = 'now'):
-        """Units nobody is computing, in order, of one kind:
+        """Units nobody is computing, of one kind: done steps first (their row's results are
+        one step away), then items, row by row. Kinds:
         'now'    the others;
         'later'  units that failed on this server: tried again once nothing else is left
                  here (time for a passing problem to pass; other servers go first);
         'alone'  units that killed two workers: last, with nothing else running here."""
-        for row in self.rows:
-            done, claimed, problems = self.done[row.id], self.claimed[row.id], self.problems[row.id]
-            for i in range(len(row)):
-                if i in done or i in claimed:
-                    continue
-                p = problems.get(i, {})
-                if self.given_up(p):
-                    continue
-                k = 'alone' if self.runs_alone(p) else \
-                    'later' if (row.id, i) in self.failed_here else 'now'
-                if k == kind:
-                    yield row, i
+        rows = [r for r in self.rows if r.id not in self.left_rows]
+        if self.has_step:
+            for row in rows:
+                if len(self.done[row.id]) == len(row) and self.kind(row, STEP) == kind:
+                    yield row, STEP
+        for row in rows:
+            if len(self.done[row.id]) < len(row):
+                for i in range(len(row)):
+                    if self.kind(row, i) == kind:
+                        yield row, i
+
+    def kind(self, row: RowSpec, i: int) -> str | None:
+        """'now', 'later' or 'alone' (see free); None if the unit is not to be had."""
+        if i in self.done[row.id] or i in self.claimed[row.id]:
+            return None
+        p = self.problems[row.id].get(i, {})
+        if self.given_up(p):
+            return None
+        return 'alone' if self.runs_alone(p) else \
+            'later' if (row.id, i) in self.failed_here else 'now'
+
+    def choose(self, kind: str):
+        """The next unit to start, or None: the first free one, or with start='spread' one
+        in the longest stretch of free items of its row: at its start, or in its middle if
+        somebody is computing the item before it and about to walk into it."""
+        first = next(self.free(kind), None)
+        if first is None or self.start != 'spread' or first[1] == STEP or kind != 'now':
+            return first
+        row = first[0]
+        best, at, n = 0, first[1], 0
+        for i in range(len(row) + 1):
+            if i < len(row) and self.kind(row, i) == 'now':
+                n += 1
+                continue
+            if n > best:
+                best, at = n, i - n
+            n = 0
+        return row, at + best // 2 if at - 1 in self.claimed[row.id] else at
 
     def has_free(self, kind: str = 'now') -> bool:
         return next(self.free(kind), None) is not None
@@ -377,6 +426,12 @@ class Server:
         if failed:
             log.info('finished, except for %d unit(s) given up (see check; retry with '
                      'run(retry_failed=True))', len(failed))
+        left = [r.name for r in self.rows if r.id in self.left_rows
+                and len(self.done[r.id]) < len(r) + self.has_step]
+        if left:
+            log.info('finished, except for rows left alone after %d failures in a row: %s',
+                     ROW_AFTER, ', '.join(left))
+        if failed or left:
             return 1
         log.info('all units are finished')
         return 0
@@ -407,6 +462,12 @@ class Server:
             self.done[row.id].add(index)
             self.drop(row, index, token)
             return None
+        if index == STEP:
+            done = {i for i in self.folder.done_in(row.id) if i < len(row)}
+            if len(done) < len(row):        # an item was found unusable since we looked
+                self.done[row.id] = done
+                self.drop(row, index, token)
+                return None
         p = self.folder.problem(row.id, index)          # (the same: failures elsewhere)
         if p:
             self.problems[row.id][index] = p
@@ -421,8 +482,12 @@ class Server:
 
     def give(self, w: WorkerHandle, row: RowSpec, index: int, token: str, alone=False) -> None:
         w.unit, w.since, w.report, w.alone = (row, index, token), time.time(), None, alone
+        w.last = None
+        job = ('step', row.name, row.group, [x['value'] for x in row.items],
+               self.t.recheck_s) if index == STEP \
+            else ('unit', row.name, index, row.items[index]['value'])
         try:
-            w.conn.send(('unit', row.name, index, row.items[index]['value']))
+            w.conn.send(job)
         except OSError:
             pass                            # it just died: handled as a death
 
@@ -436,13 +501,18 @@ class Server:
                 break
 
     def assign_one(self, w: WorkerHandle) -> bool:
-        for kind in ('now', 'later'):
-            if kind == 'later' and self.has_free('now'):
-                break
-            for row, i in self.free(kind):
+        if w.last:                              # the next item of its row, whose state it has
+            row, i = w.last[0], w.last[1] + 1
+            if i < len(row) and row.id not in self.left_rows and self.kind(row, i) == 'now':
                 token = self.take(row, i)
                 if token:
                     self.give(w, row, i, token)
+                    return True
+        for kind in ('now', 'later'):
+            while unit := self.choose(kind):    # (a failed take updates our view)
+                token = self.take(*unit)
+                if token:
+                    self.give(w, *unit, token)
                     return True
         if self.busy() or self.has_free('now') or self.has_free('later'):
             return False
@@ -563,7 +633,7 @@ class Server:
         elif kind == 'result':
             self.on_result(w, *msg[1:])
 
-    def on_result(self, w, outcome, seconds, peak, text) -> None:
+    def on_result(self, w, outcome, seconds, peak, text, invalid=()) -> None:
         row, index, token = w.unit
         w.unit, w.alone = None, False
         what = _fmt_unit(row, index)
@@ -573,17 +643,35 @@ class Server:
                                   peak_gb=peak, time=time.strftime('%Y-%m-%d %H:%M:%S'))
             self.done[row.id].add(index)
             self.failed_here.discard((row.id, index))
-            if self.problems[row.id].pop(index, None):
-                self.folder.clear_problem(row.id, index)
-            s = self.stats.setdefault(row.group or '', {'units': 0, 'seconds': 0.0})
-            s['units'] += 1
-            s['seconds'] = round(s['seconds'] + seconds, 3)
+            self.row_fails[row.id] = 0
+            # A record of an item found unusable stays until its row is finished.
+            for i in list(self.problems[row.id]) if index == STEP else [index]:
+                if index == STEP or not self.problems[row.id].get(i, {}).get('invalid'):
+                    if self.problems[row.id].pop(i, None):
+                        self.folder.clear_problem(row.id, i)
+            if index == STEP:
+                log.info('%s is finished', row.name)
+            else:
+                w.last = (row, index)
+                s = self.stats.setdefault(row.group or '', {})
+                for k, v in (('units', 1), ('seconds', seconds),
+                             ('cost', row.items[index].get('cost', 1.0))):
+                    s[k] = round(s.get(k, 0) + v, 3)
         elif outcome == 'full':
             self.leave(f'the disk is full ({_last_line(text)})')
         elif self.folder.claim_owner(row.id, index).get('token') != token:
             log.info('%s failed here, but another server took it over: not counted', what)
+        elif outcome == 'invalid':
+            for i, why in invalid:
+                # The error first: whoever sees the item free again also sees its count.
+                p = self.count(row, i, 'errors', why, invalid=True)
+                self.folder.clear_done(row.id, i)
+                self.done[row.id].discard(i)
+                log.warning('WARNING: %s: %s; %s', _fmt_unit(row, i), why,
+                            'given up' if self.given_up(p) else 'computing it again')
         else:
             self.bad += 1
+            self.row_fails[row.id] = self.row_fails.get(row.id, 0) + 1
             self.failed_here.add((row.id, index))
             p = self.count(row, index, 'errors', text)
             log.error('ERROR %s: %s; %s', what, _last_line(text),
@@ -591,6 +679,10 @@ class Server:
             if not self.good and self.bad >= LEAVE_AFTER:
                 self.leave(f'the first {self.bad} units all failed on this server: something '
                            f'may be wrong with it (see the errors above)')
+            elif self.row_fails[row.id] >= ROW_AFTER and row.id not in self.left_rows:
+                self.left_rows.add(row.id)
+                log.error('ERROR %s: %d failures in a row: this server leaves it to the others',
+                          row.name, ROW_AFTER)
         self.drop(row, index, token)
 
     def on_death(self, w: WorkerHandle) -> None:
@@ -621,10 +713,10 @@ class Server:
             fate += f'; going on with at most {self.target} worker(s)'
         log.warning('WARNING: a worker died on %s (%s): %s', _fmt_unit(row, index), why, fate)
 
-    def count(self, row, index, kind, text) -> dict:
+    def count(self, row, index, kind, text, invalid=False) -> dict:
         """Record a failure for all servers. Returns the unit's problem record."""
         try:
-            p = self.folder.add_problem(row.id, index, kind, text, self.name)
+            p = self.folder.add_problem(row.id, index, kind, text, self.name, invalid)
         except OSError as e:
             if _disk_full(e):
                 self.leave(f'the disk is full ({e})')

@@ -8,6 +8,7 @@
       servers/<server>.json          what it is doing, for check
       claims/<row>/<index>/          one owned folder per unit being computed
       done/<row>/<index>             finished items (small JSON: seconds, server, time)
+      <any>/<row>/row                the same records for the row's done step
       problems/<row>/<index>.json    deaths and errors of a unit
       stop/ALL.json, stop/<server>.json   stop requests
       logs/<server>-<time>.log       output of detached servers
@@ -42,8 +43,10 @@ STOP = 'stop'
 LOGS = 'logs'
 ALL = 'ALL'                     # stop request for every server
 
-ROW_ORDERS = ('given',)         # more come with milestone 4 (DESIGN.md, 7.2)
-STARTS = ('sequential',)
+ROW_ORDERS = ('given', 'smallest', 'largest', 'few_first')     # DESIGN.md, 7.2
+STARTS = ('sequential', 'spread')
+
+STEP = -1                       # "index" of a row's done step; its files are named 'row'
 
 READERS = 16                    # parallel reads: on a busy shared volume each one waits long
 
@@ -80,6 +83,10 @@ class RowSpec:
     def __len__(self):
         return len(self.items)
 
+    @property
+    def cost(self) -> float:
+        return sum(x.get('cost', 1.0) for x in self.items)
+
 
 def canonical(obj) -> str:
     """Canonical JSON: the same text for the same value, on every server."""
@@ -111,7 +118,7 @@ def row_id(name: str) -> str:
 
 
 def unit_name(index: int) -> str:
-    return f'{index:06d}'
+    return 'row' if index == STEP else f'{index:06d}'
 
 
 def _item_record(x, where: str) -> dict:
@@ -307,12 +314,17 @@ class FarmFolder:
     def problem(self, rid: str, index: int) -> dict:
         return fs.read_json(self.problem_path(rid, index), {})
 
-    def add_problem(self, rid: str, index: int, kind: str, text: str, server: str) -> dict:
-        """Count one more 'deaths' or 'errors' of a unit. Only the holder of its claim
-        does this, so updates do not race. Returns the new record."""
+    def add_problem(self, rid: str, index: int, kind: str, text: str, server: str,
+                    invalid: bool = False) -> dict:
+        """Count one more 'deaths' or 'errors' of a unit. Only the holder of its claim (or
+        of its row's done step) does this, so updates do not race. Returns the new record.
+        ``invalid``: the error is a finished item found unusable; such a record outlives the
+        item's next success, so that finishing and being refused cannot go on forever."""
         assert kind in ('deaths', 'errors')
         o = self.problem(rid, index)
         o[kind] = o.get(kind, 0) + 1
+        if invalid:
+            o['invalid'] = o.get('invalid', 0) + 1
         o.update(last=text[-4000:], server=server, time=time.strftime('%Y-%m-%d %H:%M:%S'))
         fs.write_json(self.problem_path(rid, index), o)
         return o
@@ -426,6 +438,8 @@ def _indices(folder: str, suffix: str = '') -> set[int]:
             n = n[:-len(suffix)]
         if n.isdigit():
             out.add(int(n))
+        elif n == unit_name(STEP):
+            out.add(STEP)
     return out
 
 

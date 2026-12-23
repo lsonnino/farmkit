@@ -262,9 +262,16 @@ stateDiagram-v2
 - on every finished item at start-up with `run(revalidate=True)`, for outputs deleted or
   written by older code. Opt-in, as it may read thousands of files.
 
+`validate` must answer `True` or `False`; no answer (a forgotten `return`) is an error. If it
+raises, the output is unusable, except for errors of the file system other than a missing
+file: those mean "cannot tell", and count as an error of the unit being run (the item, or the
+done step) without touching finished items.
+
 An item found invalid loses its done marker, goes back to pending, and **counts as one
 error on that item**, so a validation that keeps failing ends in given up instead of a
-loop.
+loop. That count survives the item's next success (which clears ordinary errors) and is
+cleared when the row's done step succeeds: otherwise an item that `run` always finishes and
+the row's validation always refuses would be computed forever.
 
 ### 5.4 The done step of a row
 
@@ -283,6 +290,14 @@ flowchart LR
 
 - Validation runs as the first phase of the done unit, in a worker, not in the master: a
   slow or buggy `validate` cannot stall scheduling.
+- Items that look invalid are looked at **again after 65 s** before anything is done about
+  them: an NFS client may not see for up to a minute a file another server has just written.
+- A server that claims a done step first checks that every item is still done: another one may
+  have found some invalid since, and validating again would count their errors twice.
+- `done(row)` receives a `DoneRow` (name, group, the items' values). Whether a farm has done
+  steps is recorded at create, so `check` knows it, and a worker class that disagrees is
+  refused. After a done step `self.previous` is `None`.
+- Done steps go before items: their row's results are one step away.
 - If an item of the row is given up, the done step never runs and the row shows as failed.
 - `done` returns 0 or 1 only. It cannot ask for items to be redone: problems it can only
   find while working make the row fail. (A `Redo([items])` escape hatch can be added later
@@ -302,8 +317,8 @@ flowchart LR
   servers/<server>.lock/         a running server: owner.json, its heartbeat
   servers/<server>.json          what it is doing, for check (written every ~10 s)
   claims/<row>/<index>/          one owned folder per unit being computed
-  claims/<row>/done/             ... the row's done step
-  done/<row>/<index>             finished items (empty marker files)
+  claims/<row>/row/              ... the row's done step
+  done/<row>/<index>             finished items (small JSON: seconds, server, time)
   done/<row>/row                 the row's done step finished
   problems/<row>/<index>.json    deaths and errors of a unit, last message, server, time
   stop/ALL.json, stop/<server>.json   stop requests
@@ -339,11 +354,13 @@ never fit here is left to other servers and shown in `check` as needing a larger
 ### 7.2 Order
 
 - **Which row first** (`row_order`): `given` (default), `smallest`, `largest` by total
-  `cost`, or `few_first` (rows that cannot use many workers first, longest first, then
+  `cost`, or `few_first` (rows of up to 16 items, which cannot use many workers, first, longest first, then
   the rest smallest first: avoids a long single-worker row at the end).
 - **Where a new worker starts within a row** (`start`): `sequential` (first free item) or
-  `spread` (middle of the longest stretch of free items, so that workers walking forward
-  collide as late as possible; best when state is reused).
+  `spread` (in the longest stretch of free items: at its start, or in its middle if somebody
+  is computing the item just before it, so that workers walking forward collide as late as
+  possible; best when state is reused). With `sequential`, several workers on one row take
+  turns and rarely get the item after their own.
 
 ### 7.3 Affinity
 
@@ -602,6 +619,7 @@ Servers must run the same code, or results differ silently.
 | memory margin | 10 % of the server's memory |
 | volume errors retried for | 15 min, every 5 s |
 | failures in a row before leaving | 5 |
+| second look at items that seem invalid | after 65 s |
 
 ---
 
@@ -666,7 +684,8 @@ the volume's clock is this machine's (a 27 min difference was seen on real serve
 file operations are fast: set ages with `set_age` and wait for events, not for fixed times.
 
 Milestones, each with tests before the next. **Done: 1, 2** (22 Dec 2026),
-**3** (23 Dec 2026; one farm on two real servers still to be run: `tests/two_servers.py`).
+**3, 4** (23 Dec 2026; milestone 3 also verified on two real servers with
+`tests/two_servers.py`).
 
 1. `fs.py`: atomic files, owned folders, locks with heartbeat and takeover.
 2. One server, fixed workers, flat inputs: create, run, check, stop, detach, retries.

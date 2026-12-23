@@ -71,3 +71,84 @@ class Echo(FarmWorker):
 
 class NoRun(FarmWorker):
     pass
+
+
+class Rows(FarmWorker):
+    """Like a trace analysis: each item (row, i) needs the sum of the items before it, kept
+    from the previous item if possible, else recomputed ("cold"). Writes one checkpoint per
+    item; done() exports the row. args: base (folder) and optional switches:
+      validate  'false' refuse everything, 'none' forget to answer, 'oserror' raise EIO,
+                'raise' raise ValueError
+      corrupt   {"row/i": n}: the first n outputs of that item are damaged after run() was
+                accepted (by a later item of the row)
+      step      'fail', 'die': what done() does while <base>/ok does not exist
+      wait_step done() waits for <base>/go"""
+
+    def setup(self, base, **switches):
+        self.base, self.sw, self.total = base, switches, None
+
+    def log(self, what):
+        with open(os.path.join(self.base, 'log'), 'a') as f:
+            f.write(what + '\n')
+
+    def path(self, item):
+        return os.path.join(self.base, 'ckpt', f'{item[0]}-{item[1]}')
+
+    def run(self, item):
+        row, i = item
+        warm = self.previous == (row, i - 1)
+        if not warm:
+            self.total = sum(range(i))
+        self.total += i
+        self.log(f'run {row}/{i} {"warm" if warm or i == 0 else "cold"}')
+        time.sleep(self.sw.get('sleep', 0.02))
+        with atomic_open(self.path(item)) as f:
+            f.write(str(self.total))
+        for key, n in self.sw.get('corrupt', {}).items():
+            r, _, k = key.partition('/')
+            mark = os.path.join(self.base, f'damage-{r}-{k}')
+            times = len(open(mark).read()) if os.path.exists(mark) else 0
+            if r == row and (i > int(k) or times and i == int(k) and n > 1) and times < n \
+                    and os.path.exists(self.path([r, int(k)])):
+                self.damage = (mark, self.path([r, int(k)]))
+        return 0
+
+    def validate(self, item):
+        mode = self.sw.get('validate')
+        if mode == 'none':
+            return None
+        if mode == 'oserror':
+            raise OSError(5, 'the volume has a problem')
+        if mode == 'raise':
+            raise ValueError('cannot parse')
+        with open(self.path(item)) as f:            # (missing: raises FileNotFoundError)
+            ok = f.read() == str(sum(range(item[1] + 1)))
+        if getattr(self, 'damage', None) and self.unit[1] is not None:
+            mark, path = self.damage                # after this item was judged: damage
+            self.damage = None
+            with open(mark, 'a') as f:
+                f.write('x')
+            os.remove(path)
+        return ok and mode != 'false'
+
+    def done(self, row):
+        self.log(f'done {row.name}')
+        while self.sw.get('wait_step') and not os.path.exists(os.path.join(self.base, 'go')):
+            self.report('exporting')
+            time.sleep(0.05)
+        if not os.path.exists(os.path.join(self.base, 'ok')):
+            if self.sw.get('step') == 'die':
+                os.kill(os.getpid(), signal.SIGKILL)
+            if self.sw.get('step') == 'fail':
+                return 1
+        with atomic_open(os.path.join(self.base, f'export-{row.name}')) as f:
+            f.write(' '.join(open(self.path(x)).read() for x in row.items))
+        return 0
+
+
+class RowsNoStep(FarmWorker):
+    def run(self, item):
+        return 0 if item[1] != -1 else 1
+
+
+RowsNoStep.__qualname__ = 'Rows'                    # the same class, its done() removed

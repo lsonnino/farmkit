@@ -6,10 +6,12 @@ setup() once, then computes one unit at a time as the master sends them. If the 
 disappears, the worker kills its own process group, so nothing keeps running unclaimed.
 
 Messages, worker to master:   ('ready',) | ('setup_failed', text) | ('report', text)
-                              | ('result', outcome, seconds, peak_gb, text)
-           master to worker:  ('unit', row_name, index, value) | None (go home)
-outcome: 'done' (run returned 0), 'error' (returned 1, anything else, or raised), 'full'
-(the disk is full: nobody's fault, not counted against the unit).
+                              | ('result', outcome, seconds, peak_gb, text, invalid)
+           master to worker:  ('unit', row_name, index, value)
+                              | ('step', row_name, group, values, recheck_s) | None (go home)
+outcome: 'done' (run returned 0, and validate True), 'error' (returned 1, anything else, or
+raised), 'full' (the disk is full: nobody's fault, not counted against the unit), 'invalid'
+(done step only: ``invalid`` lists the unusable items, [(index, why)]).
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass
 
 from . import memory
 
@@ -28,13 +31,21 @@ EXIT_SETUP = 78             # setup() failed
 REPORT_S = 0.5              # report() sends at most this often
 
 
+@dataclass(frozen=True)
+class DoneRow:
+    """What FarmWorker.done receives: a row whose items are all done."""
+    name: str
+    group: str | None
+    items: list                 # the items' values, in order
+
+
 class FarmWorker:
-    """Extend this class and override ``run``.
+    """Extend this class and override ``run``; ``validate`` and ``done`` are optional.
 
     Attributes set by farmkit before each ``run``:
-      unit      (row name, index) of the item being computed
+      unit      (row name, index) of the item being computed ((row name, None) in ``done``)
       previous  (row name, index) of the item this worker last finished successfully, or
-                None after start-up or after an error. Reuse state kept from that item only
+                None after start-up, after an error or after a done step. Reuse state kept from that item only
                 if it is the predecessor you need: farmkit does not promise it.
     """
     unit = None
@@ -49,6 +60,19 @@ class FarmWorker:
         ``item`` is the item's value as stored in the folder (decoded JSON)."""
         raise NotImplementedError('override FarmWorker.run')
 
+    def validate(self, item) -> bool:
+        """Optional: can the output of this finished item be used? Must be cheap, change
+        nothing, and answer the same on every server. Called after each successful ``run``,
+        and on every item of a row before ``done``. An item found unusable is computed
+        again, and counts one error. Raising means unusable too, except for errors of the
+        file system other than a missing file: those say nothing about the output."""
+        return True
+
+    def done(self, row: DoneRow) -> int:
+        """Optional: called once every item of a row is done and valid (e.g. to export its
+        results). Same rules as ``run``: return 0 or 1, may be started again."""
+        return 0
+
     def cleanup(self):
         """Best effort, when the worker is sent home. Never called if it is killed."""
 
@@ -62,6 +86,11 @@ class FarmWorker:
 
 def worker_class_name(cls) -> str:
     return f'{cls.__module__}:{cls.__qualname__}'
+
+
+def has_step(cls) -> bool:
+    """Whether rows have a done step."""
+    return cls.done is not FarmWorker.done
 
 
 def check_worker_class(cls) -> None:
@@ -140,6 +169,54 @@ class _suppress_reconfigure:
         return exc[0] is not None and issubclass(exc[0], (AttributeError, ValueError, OSError))
 
 
+def _outcome(method: str, rc) -> tuple[str, str]:
+    """Exactly 0 or 1: a forgotten ``return`` must not count as success."""
+    if rc == 0 and rc is not False:
+        return 'done', ''
+    if rc == 1 and rc is not True:
+        return 'error', f'{method}() returned 1'
+    return 'error', f'{method}() returned {rc!r}, not 0 or 1'
+
+
+def _unusable(w: FarmWorker, value) -> str | None:
+    """Why validate() refuses an item, or None if it is usable. Raises when it cannot tell
+    (an error of the volume, or a validate() that does not answer True or False)."""
+    try:
+        ok = w.validate(value)
+    except MemoryError:
+        raise
+    except OSError as e:
+        if isinstance(e, (FileNotFoundError, NotADirectoryError)):
+            return f'validate() raised {type(e).__name__}: {e}'
+        raise
+    except Exception as e:
+        return f'validate() raised {type(e).__name__}: {e}'
+    if ok is True or ok is False:
+        return None if ok else 'validate() refused its output'
+    raise TypeError(f'validate() returned {ok!r}, not True or False')
+
+
+def _step(w: FarmWorker, row: DoneRow, recheck_s: float = 0.0):
+    """A row's done step: validate every item, then done(). -> (outcome, text, invalid)
+
+    Items that look unusable are looked at again after ``recheck_s``: an NFS client may not
+    see for up to a minute a file that another server has just written."""
+    if type(w).validate is not FarmWorker.validate:
+        invalid = []
+        for i, value in enumerate(row.items):
+            w.report(f'validating {i + 1}/{len(row.items)}')
+            if _unusable(w, value):
+                invalid.append(i)
+        if invalid:
+            w.report(f'{len(invalid)} item(s) look unusable: looking again in {recheck_s:.0f} s')
+            time.sleep(recheck_s)
+            invalid = [(i, why) for i in invalid if (why := _unusable(w, row.items[i]))]
+        if invalid:
+            return 'invalid', f'{len(invalid)} item(s) unusable', invalid
+        w.report('')
+    return *_outcome('done', w.done(row)), []
+
+
 def _serve(conn, cls, args, report_s):
     w = cls()
     try:
@@ -168,18 +245,22 @@ def _serve(conn, cls, args, report_s):
             except Exception:
                 traceback.print_exc()
             return
-        _kind, row, index, value = job
-        w.unit = (row, index)
+        invalid = []
         memory.reset_peak()
         t = time.monotonic()
         try:
-            rc = w.run(value)
-            if rc == 0 and rc is not False:
-                outcome, text = 'done', ''
-            elif rc == 1 and rc is not True:
-                outcome, text = 'error', 'run() returned 1'
+            if job[0] == 'step':
+                _kind, row, group, values, recheck_s = job
+                w.unit = (row, None)
+                outcome, text, invalid = _step(w, DoneRow(row, group, values), recheck_s)
             else:
-                outcome, text = 'error', f'run() returned {rc!r}, not 0 or 1'
+                _kind, row, index, value = job
+                w.unit = (row, index)
+                outcome, text = _outcome('run', w.run(value))
+                if outcome == 'done':
+                    why = _unusable(w, value)
+                    if why:
+                        outcome, text = 'error', f'run() returned 0, but {why}'
         except MemoryError:
             traceback.print_exc()
             _exit(EXIT_NO_MEMORY)               # as if the system had killed it
@@ -190,6 +271,6 @@ def _serve(conn, cls, args, report_s):
         if last[1] is not None:                 # the latest report, held back by the throttle
             conn.send(('report', last[1]))
             last[1] = None
-        w.previous = w.unit if outcome == 'done' else None
+        w.previous = w.unit if outcome == 'done' and job[0] == 'unit' else None
         w.unit = None
-        conn.send(('result', outcome, seconds, memory.peak_gb(), text[-4000:]))
+        conn.send(('result', outcome, seconds, memory.peak_gb(), text[-4000:], invalid))

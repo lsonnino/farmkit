@@ -12,7 +12,7 @@ from tests.helpers import CTX, FolderTest
 from tests.workers import Echo, NoRun
 
 FAST = {'status_s': 0.3, 'refresh_s': 0.5, 'idle_refresh_s': 0.2, 'abandoned_s': 1.0,
-        'stop_s': 0.2, 'lock_s': 1.0, 'beat_s': 0.5, 'retry_s': 0.2}
+        'stop_s': 0.2, 'lock_s': 1.0, 'beat_s': 0.5, 'retry_s': 0.2, 'recheck_s': 0.1}
 
 logging.getLogger('farmkit').addHandler(logging.NullHandler())   # quiet unless captured
 
@@ -147,8 +147,6 @@ class Basics(FarmTest):
                 farm.run(Echo, **kw)
         with self.assertRaises(NotImplementedError):
             farm.extend([1])
-        with self.assertRaises(NotImplementedError):
-            Farm.create(self.p('f5'), inputs=[1], worker=Echo, row_order='largest')
 
 
 class Failures(FarmTest):
