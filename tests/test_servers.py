@@ -282,7 +282,7 @@ class Volume(FolderTest):
         token = s.take(row, 0)
         f.unclaim(row.id, 0, token)
         other = f.claim(row.id, 0, 's2', 'x')
-        w = mock.Mock(unit=(row, 0, token), alone=False)
+        w = mock.Mock(unit=(row, 0, token), alone=False, peak=0.0)
         s.on_result(w, 'error', 1.0, None, 'boom')
         self.assertEqual(f.problem(row.id, 0), {})
         self.assertEqual(f.claim_owner(row.id, 0)['token'], other)

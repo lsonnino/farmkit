@@ -372,31 +372,43 @@ free. Only then does it go through the order above.
 `run(workers=N)` fixes the number; `workers="auto"` (the default) adjusts it to
 memory, never above the usable CPUs (cgroup limits included). Automatic workers can be
 turned off. With a fixed number, a worker death that looks like lack of memory (SIGKILL or
-`MemoryError`) lowers the number by one for the rest of the run. Until milestone 5,
-`"auto"` means one worker per usable CPU.
+`MemoryError`) lowers the number by one for the rest of the run.
 
 ### 7.5 Automatic workers
 
 What counts is the memory each unit will need, not the number of workers: so memory is
 checked each time a unit is handed out.
 
-1. **Estimate.** A unit's need is its `mem_gb` if given, corrected per group by what was
-   measured; units of a group with nothing comparable measured yet get **3x** their
-   estimate reserved; once measured, **1.1x** the measurement. With no `mem_gb` at all, the
-   first unit of a group runs alone until measured.
+1. **Estimate** (`auto.py`). Measurements are kept per kind of unit: the row's `group`; else
+   the row itself; rows of one item without a group all together; done steps all together.
+   - With `mem_gb`: estimate × the largest measured/estimated ratio of its kind, × **1.1**.
+     While nothing comparable was measured to its end, at least **3x** the estimate.
+     Estimates under 0.25 GB count as 0.25: a worker takes some memory anyway, and a tiny
+     estimate would make the ratio of the whole kind huge.
+   - Without: **1.1x** the largest peak of its kind. While nothing was measured, the unit
+     starts only when nothing else runs on the server; once it was watched for 5 min,
+     others of its kind may start with **3x** its peak so far. So `mem_gb`, even rough,
+     makes a farm with many kinds start much faster.
+   - Comparable: at most twice the `cost` and 1.5x the `mem_gb` of what was measured.
+   - Running units count as soon as they exceed what was measured.
+   - A done step: 1.1x the largest done step measured, at least 1 GB.
 2. **Room.** A unit starts only if its need fits into: free memory − margin − what the
-   running units may still grow by (their need minus what they use now). Margin default:
-   10 % of the server's memory.
-3. **Measure.** Peak resident memory of each worker **and its child processes** (a command
-   `run()` that starts a program does its real work in a child), read from `/proc`. Peaks are shared through the
-   status files, so a server joining late knows them.
-4. **Shed.** If free memory falls below a quarter of the margin anyway, kill the worker
-   whose loss costs least (work done so far per GB freed), release its unit (not a
-   failure), and allow no more workers until that group is finished.
-5. **After a death**, the same cap: no more workers until that group is finished.
-6. **One worker always runs** (if anything fits the server at all, 7.1).
-7. A worker idle for more than a minute, or holding far more memory than its next unit
-   needs (Python does not give memory back), is sent home and replaced when needed.
+   running units may still grow by (their need minus what they use now). After 5 min on a
+   unit, its own peak so far × 1.1 is its need. Margin default: 10 % of the server's memory.
+3. **Measure.** Resident memory of each worker **and its child processes** (a `run()` that
+   starts a program does its real work in a child), read from `/proc` every 2 s, plus the
+   kernel's own peak of the worker and of its ended children. Shared pages count once per
+   process, so a `run()` that forks is overestimated (the safe side). Measurements are
+   shared through the status files and survive restarts.
+4. **Shed.** If free memory falls below a quarter of the margin anyway, idle workers go
+   home, then the unit whose loss costs least (time spent per GB freed) is released (not a
+   failure), and no workers are added until the units of that kind are finished.
+5. **After a death** that looks like lack of memory, the same cap.
+6. **One worker always runs**, whatever its unit needs, unless its estimate exceeds the
+   server's memory minus the margin: such units are left to larger servers (7.1).
+7. A worker idle for more than a minute, refused for lack of memory, or holding far more
+   than its next unit needs (Python does not give memory back), is sent home and replaced
+   when needed.
 
 ### 7.6 Leaving instead of failing everything
 
@@ -670,6 +682,7 @@ farmkit/                 (the future repository)
     folder.py            farm folder layout: settings, inputs, done, claims, problems, stop
     master.py            scheduling loop, worker handling, stop, signals
     worker.py            worker process, FarmWorker, orphan watch
+    auto.py              what units need in memory: estimates and measurements
     memory.py            free/total memory with cgroups, process-tree peaks, usable CPUs
     check.py             progress report
     cli.py               python -m farmkit check / stop
@@ -684,8 +697,8 @@ the volume's clock is this machine's (a 27 min difference was seen on real serve
 file operations are fast: set ages with `set_age` and wait for events, not for fixed times.
 
 Milestones, each with tests before the next. **Done: 1, 2** (22 Dec 2026),
-**3, 4** (23 Dec 2026; milestone 3 also verified on two real servers with
-`tests/two_servers.py`).
+**3, 4, 5** (23 Dec 2026; milestones 3 and 4 also verified on two real
+servers with `tests/two_servers.py`; 5 only with simulated memory limits).
 
 1. `fs.py`: atomic files, owned folders, locks with heartbeat and takeover.
 2. One server, fixed workers, flat inputs: create, run, check, stop, detach, retries.

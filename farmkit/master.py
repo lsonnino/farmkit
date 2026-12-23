@@ -1,7 +1,7 @@
 """The master: one per server. Schedules units onto workers, never runs user code itself
 (DESIGN.md, sections 5, 7 and 9).
 
-Scope so far (milestones 2 to 4): a fixed number of workers, rows with affinity, order and
+Scope so far (milestones 2 to 5): a fixed or automatic number of workers, rows with affinity, order and
 start policies, validation and done steps, retries with limits, runs-alone for units that killed two workers, the
 leave rules, stop (drain / now), signals, and freeing the claims of servers that are gone.
 """
@@ -18,7 +18,8 @@ import time
 from dataclasses import dataclass, field, fields
 from multiprocessing.connection import wait as mp_wait
 
-from . import fs
+from . import fs, memory
+from .auto import Needs, key_of
 from .folder import SERVERS, STEP, FarmFolder, RowSpec
 from .worker import EXIT_NO_MEMORY, EXIT_SETUP, worker_main
 
@@ -42,6 +43,10 @@ class Timing:
     give_up_s: float = 900.0        # ... and how long such errors may last
     report_s: float = 0.5           # workers' report() throttle
     beat_s: float = fs.BEAT_S       # server lock heartbeat
+    watch_s: float = 2.0            # look at the workers' memory (automatic workers)
+    learn_s: float = 60.0           # read what the other servers measured
+    measure_s: float = 300.0        # a unit watched for this long says enough about its memory
+    idle_s: float = 60.0            # a worker without work for this long is sent home
     recheck_s: float = 65.0         # look again at items that seem unusable (done step)
     stale_s: float = fs.STALE_S     # a server without heartbeat for this long is gone
 
@@ -64,6 +69,11 @@ class WorkerHandle:
     since: float = 0.0              # when it got its unit (time.time())
     report: str | None = None
     alone: bool = False             # its unit runs with nothing else on this server
+    plan: tuple | None = None       # (RowSpec, index) it was started for, until it is ready
+    now: float = 0.0                # GB of the worker and its children, as last seen
+    peak: float = 0.0               # ... at most, during its unit
+    key: str | None = None          # kind of unit it computed last (auto.key_of)
+    idle_since: float = field(default_factory=time.monotonic)
     last: tuple | None = None       # (RowSpec, index) it finished last, whose state it holds
 
 
@@ -109,7 +119,10 @@ def _memory_like(code) -> bool:
 
 class Server:
     def __init__(self, folder: FarmFolder, worker_cls, name: str, workers: int,
-                 only=None, retry_failed=False, timing: Timing | None = None):
+                 only=None, retry_failed=False, timing: Timing | None = None,
+                 margin_gb: float | None = None):
+        """``margin_gb``: None for a fixed number of workers; else as many as the memory
+        allows, at most ``workers``, leaving this much free."""
         self.folder = folder
         self.cls = worker_cls
         self.name = name
@@ -133,6 +146,12 @@ class Server:
         self.claimed: dict[str, set] = {}
         self.problems: dict[str, dict] = {}
         self.failed_here: set = set()   # (row id, index) of units that failed on this server
+        self.auto = margin_gb is not None
+        self.margin = margin_gb or 0.0
+        self.free_gb, self.total_gb = memory.memory_gb()
+        self.needs = Needs()
+        self.held = None                # why no more workers: None / 'memory' / 'measuring'
+        self.capped_by = None           # key of the units that lowered self.target
         self.row_fails: dict[str, int] = {}     # failures in a row here, per row
         self.left_rows: set = set()     # rows this server leaves to the others
         self.refreshed = None
@@ -191,6 +210,7 @@ class Server:
             if not rows:
                 raise ValueError(f'no row matches only={self.only}')
         self.rows = _order(rows, self.row_order)
+        self.learn()
         self.refresh()
         if self.retry_failed:
             for row in rows:
@@ -201,8 +221,9 @@ class Server:
                         del self.problems[row.id][i]
         n_items = sum(len(r) for r in rows)
         n_done = sum(len(self.done[r.id] - {STEP}) for r in rows)
-        log.info('server %s: %d worker(s) on %s; %d rows, %d of %d items done',
-                 self.name, self.target, self.folder.path, len(rows), n_done, n_items)
+        log.info('server %s: %d worker(s)%s on %s; %d rows, %d of %d items done',
+                 self.name, self.target, f' at most, leaving {self.margin:.1f} of '
+                 f'{self.total_gb:.0f} GB free,' if self.auto else '', self.folder.path, len(rows), n_done, n_items)
 
     # -- what is where --------------------------------------------------------------------- #
 
@@ -252,16 +273,16 @@ class Server:
         if i in self.done[row.id] or i in self.claimed[row.id]:
             return None
         p = self.problems[row.id].get(i, {})
-        if self.given_up(p):
+        if self.given_up(p) or self.too_large(row, i):
             return None
         return 'alone' if self.runs_alone(p) else \
             'later' if (row.id, i) in self.failed_here else 'now'
 
-    def choose(self, kind: str):
+    def choose(self, kind: str, w: WorkerHandle | None = None):
         """The next unit to start, or None: the first free one, or with start='spread' one
         in the longest stretch of free items of its row: at its start, or in its middle if
         somebody is computing the item before it and about to walk into it."""
-        first = next(self.free(kind), None)
+        first = next(self.fitting(self.free(kind), w), None)
         if first is None or self.start != 'spread' or first[1] == STEP or kind != 'now':
             return first
         row = first[0]
@@ -273,7 +294,105 @@ class Server:
             if n > best:
                 best, at = n, i - n
             n = 0
-        return row, at + best // 2 if at - 1 in self.claimed[row.id] else at
+        unit = row, at + best // 2 if at - 1 in self.claimed[row.id] else at
+        return next(self.fitting([unit], w), first)
+
+    # -- automatic number of workers (DESIGN.md, 7.5) ---------------------------------------- #
+    #
+    # What counts is the memory each unit is going to need, not the number of workers: it is
+    # checked whenever a unit is handed out. A worker that gets none for lack of memory goes
+    # home, and a new one is started when there is a unit that fits.
+
+    def too_large(self, row: RowSpec, i: int) -> bool:
+        """Whether a unit can never fit on this server."""
+        return self.auto and self.needs.likely(row, i) > self.total_gb - self.margin
+
+    def running(self, but=None):
+        """[(worker, row, index)] of workers with a unit, or starting for one."""
+        return [(w, *(w.unit or w.plan)[:2]) for w in self.workers
+                if w is not but and (w.unit or w.plan)]
+
+    def reserved(self, w: WorkerHandle, row: RowSpec, i: int) -> float:
+        """GB for a unit handed out. After a while on it, its peak until now says enough."""
+        need = self.needs.need(row, i)
+        if w.unit and time.time() - w.since >= self.t.measure_s and w.peak:
+            need = min(need, 1.1 * w.peak)
+        return max(w.peak, need)
+
+    def room(self, w: WorkerHandle | None = None) -> float:
+        """GB for one more unit, computed by ``w`` or a new worker: what is free, less the
+        margin and what the running units are still going to take."""
+        room = self.free_gb - self.margin
+        for x, row, i in self.running(but=w):
+            room -= max(0.0, self.reserved(x, row, i) - x.now)
+        return room + (w.now if w else 0.0)         # (it uses its memory again)
+
+    def fitting(self, units, w: WorkerHandle | None = None):
+        """Those of ``units`` there is memory for now. With nothing else running, all: one
+        worker always runs, whatever its unit needs."""
+        if not self.auto or not self.running(but=w):
+            yield from units
+            return
+        room = self.room(w)
+        for row, i in units:
+            if self.needs.need(row, i) <= room:
+                yield row, i
+            elif self.needs.known(row, i):
+                self.held = 'memory'
+            else:
+                self.held = self.held or 'measuring'
+
+    def look(self) -> None:
+        """Read the free memory and the workers' memory, and learn from them."""
+        now = memory.trees_gb([w.proc.pid for w in self.workers])
+        free = memory.memory_gb()[0]
+        self.free_gb = self.free_gb if free is None else free
+        for w in self.workers:
+            w.now = now[w.proc.pid]
+            if w.unit:
+                w.peak = max(w.peak, w.now)
+                self.needs.measure(*w.unit[:2], w.peak, finished=False,
+                                   watched=time.time() - w.since >= self.t.measure_s)
+
+    def watch(self) -> None:
+        """If memory runs out although every unit had its reserve, give up one unit before
+        the system kills a process of its choice."""
+        self.look()
+        while self.free_gb < self.margin / 4 and len(self.workers) > 1:
+            idle = self.idle()
+            if idle:
+                for w in idle:
+                    self.send_home(w)
+            else:                       # the one that loses the least work for its memory
+                w = min(self.workers, key=lambda x:
+                        (time.time() - x.since if x.unit else 0) / max(x.now, 0.1))
+                unit = w.unit or w.plan
+                why = f'only {self.free_gb:.1f} GB of memory left'
+                if w.unit:
+                    self.abandon(w, f'{why}; it is computed again later')
+                else:
+                    self.kill(w)
+                    self.workers.remove(w)
+                if unit:
+                    self.cap(key_of(*unit[:2]), why)
+            self.look()
+
+    def cap(self, key: str, why: str) -> None:
+        """No more workers than now until the units of this kind are finished."""
+        self.target, self.capped_by = max(1, len(self.workers)), key
+        log.warning('WARNING: %s: at most %d worker(s) until the units of %s are finished',
+                    why, self.target, key)
+
+    def uncap(self) -> None:
+        if self.capped_by and not any(key_of(row, i) == self.capped_by for units in (
+                [x[1:] for x in self.running()], self.free('now'), self.free('later'),
+                self.free('alone')) for row, i in units):
+            self.target, self.capped_by = self.asked, None
+
+    def learn(self) -> None:
+        """Take over what was measured by all servers, also in earlier runs."""
+        for s in self.folder.servers().values():
+            self.needs.merge(s['status'].get('memory'))
 
     def has_free(self, kind: str = 'now') -> bool:
         return next(self.free(kind), None) is not None
@@ -331,7 +450,15 @@ class Server:
             return 1 if self.failure else 0
         if not self.stopping and self.due('abandoned', self.t.abandoned_s):
             self.free_abandoned()
+        if self.auto:
+            if self.due('learn', self.t.learn_s):
+                self.learn()
+            if self.due('watch', self.t.watch_s):
+                self.watch()
+            if self.due('uncap', self.t.idle_refresh_s):
+                self.uncap()
         if not self.stopping:
+            self.held = None
             self.assign()
             self.spawn()
         rc = None
@@ -431,7 +558,13 @@ class Server:
         if left:
             log.info('finished, except for rows left alone after %d failures in a row: %s',
                      ROW_AFTER, ', '.join(left))
-        if failed or left:
+        large = [_fmt_unit(row, i) for row in self.rows for i in range(len(row))
+                 if i not in self.done[row.id] and self.too_large(row, i)
+                 and not self.given_up(self.problems[row.id].get(i, {}))]
+        if large:
+            log.info('finished, except for %d unit(s) that need a server with more memory: %s',
+                     len(large), ', '.join(large[:10]) + (' ...' if len(large) > 10 else ''))
+        if failed or left or large:
             return 1
         log.info('all units are finished')
         return 0
@@ -482,7 +615,7 @@ class Server:
 
     def give(self, w: WorkerHandle, row: RowSpec, index: int, token: str, alone=False) -> None:
         w.unit, w.since, w.report, w.alone = (row, index, token), time.time(), None, alone
-        w.last = None
+        w.last, w.plan, w.peak, w.key, self.held = None, None, 0.0, key_of(row, index), None
         job = ('step', row.name, row.group, [x['value'] for x in row.items],
                self.t.recheck_s) if index == STEP \
             else ('unit', row.name, index, row.items[index]['value'])
@@ -496,20 +629,29 @@ class Server:
         if any(w.alone for w in self.busy()):
             return                          # a unit runs alone
         self.refresh(self.t.refresh_s)
+        if self.auto and self.idle() and self.due('look', 0.25):
+            self.look()
         for w in self.idle():
-            if not self.assign_one(w):
+            if w in self.workers and not self.assign_one(w):
                 break
 
     def assign_one(self, w: WorkerHandle) -> bool:
         if w.last:                              # the next item of its row, whose state it has
             row, i = w.last[0], w.last[1] + 1
-            if i < len(row) and row.id not in self.left_rows and self.kind(row, i) == 'now':
+            if i < len(row) and row.id not in self.left_rows and self.kind(row, i) == 'now' \
+                    and next(self.fitting([(row, i)], w), None):
                 token = self.take(row, i)
                 if token:
                     self.give(w, row, i, token)
                     return True
         for kind in ('now', 'later'):
-            while unit := self.choose(kind):    # (a failed take updates our view)
+            while unit := self.choose(kind, w):     # (a failed take updates our view)
+                if self.auto and w.key not in (None, key_of(*unit)) \
+                        and w.now > max(1.5, 2 * self.needs.need(*unit)):
+                    # It kept memory of heavier units (Python does not give all of it back),
+                    # which would be taken for this one's. A new worker takes the unit.
+                    self.send_home(w)
+                    return True
                 token = self.take(*unit)
                 if token:
                     self.give(w, *unit, token)
@@ -530,6 +672,9 @@ class Server:
 
     def spawn(self) -> None:
         """Start workers for free units; send home those with nothing to do."""
+        if self.auto:
+            self.spawn_auto()
+            return
         waiting = len(self.idle()) + len(self.starting())
         free = 0
         for kind in ('now', 'later'):
@@ -548,13 +693,33 @@ class Server:
             for w in self.idle():
                 self.send_home(w)
 
-    def start_worker(self) -> None:
+    def spawn_auto(self) -> None:
+        """Start workers as long as there are units that fit."""
+        if any(w.alone for w in self.busy()):
+            return
+        for w in self.idle():                   # (assign() had nothing for them)
+            if self.held == 'memory' or not self.has_any_free() \
+                    or time.monotonic() - w.idle_since > self.t.idle_s:
+                self.send_home(w)
+        if self.idle():
+            return
+        while len(self.workers) < self.target:
+            planned = [w.plan for w in self.starting()]
+            kind = 'now' if self.has_free('now') else 'later'
+            unit = next((u for u in self.fitting(self.free(kind)) if u not in planned), None)
+            if unit is None:
+                break
+            self.start_worker(unit)
+        if not self.workers and self.has_free('alone'):
+            self.start_worker()
+
+    def start_worker(self, plan=None) -> None:
         parent, child = self.ctx.Pipe()
         proc = self.ctx.Process(target=worker_main, name=f'farmkit-worker-{self.next_id}',
                                 args=(child, self.cls, self.args, os.getpid(), self.t.report_s))
         proc.start()
         child.close()
-        self.workers.append(WorkerHandle(self.next_id, proc, parent))
+        self.workers.append(WorkerHandle(self.next_id, proc, parent, plan=plan))
         self.next_id += 1
 
     def send_home(self, w: WorkerHandle) -> None:
@@ -624,7 +789,7 @@ class Server:
     def on_message(self, w: WorkerHandle, msg) -> None:
         kind = msg[0]
         if kind == 'ready':
-            w.ready, self.bad_starts = True, 0
+            w.ready, w.plan, w.idle_since, self.bad_starts = True, None, time.monotonic(), 0
         elif kind == 'report':
             w.report = msg[1]
         elif kind == 'setup_failed':
@@ -635,7 +800,8 @@ class Server:
 
     def on_result(self, w, outcome, seconds, peak, text, invalid=()) -> None:
         row, index, token = w.unit
-        w.unit, w.alone = None, False
+        w.unit, w.alone, w.idle_since = None, False, time.monotonic()
+        peak = round(max(peak or 0.0, w.peak), 4)
         what = _fmt_unit(row, index)
         if outcome == 'done':
             self.good += 1
@@ -644,6 +810,7 @@ class Server:
             self.done[row.id].add(index)
             self.failed_here.discard((row.id, index))
             self.row_fails[row.id] = 0
+            self.needs.measure(row, index, peak, finished=True)
             # A record of an item found unusable stays until its row is finished.
             for i in list(self.problems[row.id]) if index == STEP else [index]:
                 if index == STEP or not self.problems[row.id].get(i, {}).get('invalid'):
@@ -708,7 +875,9 @@ class Server:
         self.drop(row, index, token)
         fate = ('given up' if self.given_up(p) else
                 'kept for the end, to run alone' if self.runs_alone(p) else 'will be tried again')
-        if _memory_like(code) and self.target > 1:
+        if _memory_like(code) and self.auto:
+            self.cap(key_of(row, index), 'a worker died, probably for lack of memory')
+        elif _memory_like(code) and self.target > 1:
             self.target -= 1
             fate += f'; going on with at most {self.target} worker(s)'
         log.warning('WARNING: a worker died on %s (%s): %s', _fmt_unit(row, index), why, fate)
@@ -735,10 +904,14 @@ class Server:
             'started': self.started, 'time': time.strftime('%Y-%m-%d %H:%M:%S'),
             'workers': len(self.workers), 'target': self.target, 'asked': self.asked,
             'running': [{'row': w.unit[0].name, 'index': w.unit[1],
-                         'seconds': round(time.time() - w.since, 1), 'report': w.report}
+                         'seconds': round(time.time() - w.since, 1), 'report': w.report,
+                         'gb': round(w.now, 2) if self.auto else None}
                         for w in self.busy()],
             'done_here': self.good, 'failed_here': self.bad, 'stats': self.stats,
-            'failure': self.failure,
+            'failure': self.failure, 'memory': self.needs.of,
+            'auto': self.auto, 'held': self.held, 'capped_by': self.capped_by,
+            'free_gb': self.free_gb, 'total_gb': self.total_gb,
+            'limit_gb': self.total_gb - self.margin if self.auto else None,
         }
         try:
             self.folder.write_status(self.name, status)

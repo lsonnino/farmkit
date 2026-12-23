@@ -247,6 +247,7 @@ def _serve(conn, cls, args, report_s):
             return
         invalid = []
         memory.reset_peak()
+        children = memory.children_peak_gb()
         t = time.monotonic()
         try:
             if job[0] == 'step':
@@ -273,4 +274,7 @@ def _serve(conn, cls, args, report_s):
             last[1] = None
         w.previous = w.unit if outcome == 'done' and job[0] == 'unit' else None
         w.unit = None
-        conn.send(('result', outcome, seconds, memory.peak_gb(), text[-4000:], invalid))
+        peak, ended = memory.peak_gb() or 0.0, memory.children_peak_gb()
+        if ended > children:                    # a program run() started, larger than any before
+            peak = max(peak, ended)
+        conn.send(('result', outcome, seconds, peak, text[-4000:], invalid))

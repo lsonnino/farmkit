@@ -17,7 +17,7 @@ from . import __version__, PROTOCOL, fs
 from .check import SILENT_S, report, status
 from .folder import LOGS, ROW_ORDERS, STARTS, FarmFolder, normalize_inputs, server_name
 from .master import Server, Timing
-from .memory import usable_cpus
+from .memory import memory_gb, usable_cpus
 from .worker import check_worker_class, has_step, worker_class_name
 
 log = logging.getLogger('farmkit')
@@ -138,8 +138,10 @@ class Farm:
             _timing: dict | None = None) -> RunResult:
         """This server joins the farm and works until nothing is left, or it is stopped.
 
-        workers       a number, or "auto": one per usable CPU for now (memory-aware from
-                      milestone 5).
+        workers       a number, or "auto": as many as the free memory allows. Items' mem_gb
+                      make it start faster; it corrects them with what it measures.
+        margin_gb     "auto": memory to leave free (default: 10 % of this server's).
+        max_workers   "auto": at most this many (default: the usable CPUs).
         name          this server's name (default: the host name); unique among servers.
         only          row names or shell-style patterns ("bfs-*"): only those, here.
         retry_failed  try again the units that were given up.
@@ -154,34 +156,38 @@ class Farm:
         if has_step(worker) != self.settings.get('done_step', False):
             raise TypeError(f'{given} {"has" if has_step(worker) else "does not have"} a done() '
                             f'method, unlike when this farm was created')
-        if margin_gb is not None or max_workers is not None:
-            _later('margin_gb / max_workers (automatic workers)', 5)
         if revalidate:
             _later('revalidate', 6)
         if new_version:
             _later('new_version', 6)
-        auto = workers == 'auto'
-        if auto:
-            workers = usable_cpus()
-        elif not (isinstance(workers, int) and workers >= 1):
-            raise ValueError(f'workers must be a number >= 1 or "auto", not {workers!r}')
+        margin = None
+        if workers == 'auto':
+            total = memory_gb()[1]
+            if total is None:
+                raise RuntimeError('cannot read the memory of this machine: give workers a number')
+            margin = 0.1 * total if margin_gb is None else float(margin_gb)
+            if not 0 <= margin < total:
+                raise ValueError(f'margin_gb must be between 0 and the memory of this server '
+                                 f'({total:.1f} GB)')
+            workers = usable_cpus() if max_workers is None else max_workers
+        elif margin_gb is not None or max_workers is not None:
+            raise ValueError('margin_gb and max_workers are for workers="auto"')
+        if isinstance(workers, bool) or not (isinstance(workers, int) and workers >= 1):
+            raise ValueError(f'the number of workers must be >= 1 (or "auto"), not {workers!r}')
         if isinstance(only, str):
             only = [only]
         name = server_name(name)
         timing = Timing.of(_timing)
         if detach:
-            return self._detach(worker, workers, auto, name, only, retry_failed, timing)
-        return self._run_here(worker, workers, auto, name, only, retry_failed, timing)
+            return self._detach(worker, workers, margin, name, only, retry_failed, timing)
+        return self._run_here(worker, workers, margin, name, only, retry_failed, timing)
 
-    def _run_here(self, worker, workers, auto, name, only, retry_failed, timing,
+    def _run_here(self, worker, workers, margin, name, only, retry_failed, timing,
                   on_started=None) -> RunResult:
         _setup_logging()
         server = Server(self.folder, worker, name, workers, only=only,
-                        retry_failed=retry_failed, timing=timing)
+                        retry_failed=retry_failed, timing=timing, margin_gb=margin)
         server.on_started = on_started
-        if auto:
-            log.info('workers="auto": one per usable CPU (%d) for now; memory-aware workers '
-                     'come with milestone 5', workers)
         restore = {}
 
         def on_signal(_num, _frame):
@@ -196,7 +202,7 @@ class Farm:
                 signal.signal(s, h)
         return RunResult(code, state, name, os.getpid())
 
-    def _detach(self, worker, workers, auto, name, only, retry_failed, timing) -> RunResult:
+    def _detach(self, worker, workers, margin, name, only, retry_failed, timing) -> RunResult:
         """Double fork: the server runs in a new session, its output in a log file. Returns
         once it has started (or failed to)."""
         os.makedirs(self.folder.p(LOGS), exist_ok=True)
@@ -250,7 +256,7 @@ class Farm:
                 os.close(w)
             code = 1
             try:
-                code = self._run_here(worker, workers, auto, name, only, retry_failed, timing,
+                code = self._run_here(worker, workers, margin, name, only, retry_failed, timing,
                                       on_started=started).code
             except BaseException as e:
                 import traceback

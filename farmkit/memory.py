@@ -1,12 +1,13 @@
 """Memory and CPUs of this machine, and memory of processes (Linux).
 
 Limits of the container this runs in (cgroup v2 or v1) are taken into account. Automatic
-workers (DESIGN.md, 7.5) build on this; milestone 2 uses only the CPU count and peaks.
+workers (DESIGN.md, 7.5) build on this.
 """
 from __future__ import annotations
 
 import contextlib
 import os
+import resource
 
 
 def _read(path: str) -> str:
@@ -75,3 +76,36 @@ def peak_gb(pid='self') -> float | None:
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+def trees_gb(pids) -> dict:
+    """{pid: GB of resident memory now} for each process of ``pids`` together with all its
+    descendants and the other processes of its session. One pass over /proc. Pages shared
+    between processes count once per process, so forked children are overestimated."""
+    page = os.sysconf('SC_PAGE_SIZE')
+    procs = {}                                      # pid -> (parent, session, bytes)
+    for name in os.listdir('/proc'):
+        if name.isdigit():
+            try:
+                with open(f'/proc/{name}/stat', 'rb') as f:
+                    data = f.read()
+                x = data[data.rindex(b')') + 2:].split()
+                procs[int(name)] = int(x[1]), int(x[3]), int(x[21]) * page
+            except (OSError, ValueError, IndexError):
+                pass                                # it just ended
+    out = dict.fromkeys(pids, 0.0)
+    for pid, (parent, session, size) in procs.items():
+        root = pid if pid in out else session if session in out else None
+        for _ in range(64):                         # else: look for a known ancestor
+            if root is not None or parent not in procs:
+                break
+            root = parent if parent in out else None
+            parent = procs[parent][0]
+        if root is not None:
+            out[root] += size / 1e9
+    return out
+
+
+def children_peak_gb() -> float:
+    """Peak memory of the largest child process that has ended so far, in GB."""
+    return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 / 1e9

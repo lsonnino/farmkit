@@ -142,7 +142,7 @@ class Basics(FarmTest):
 
     def test_later_milestones_say_so(self):
         farm = self.create(self.items(1))
-        for kw in ({'margin_gb': 4}, {'revalidate': True}, {'new_version': True}):
+        for kw in ({'revalidate': True}, {'new_version': True}):
             with self.assertRaises(NotImplementedError):
                 farm.run(Echo, **kw)
         with self.assertRaises(NotImplementedError):

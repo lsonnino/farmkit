@@ -46,7 +46,7 @@ def status(folder: FarmFolder) -> dict:
                 run_here.add(i)
                 srv, entry = by_unit.get((row.name, i), (o.get('server'), {}))
                 running.append({'row': row.name, 'index': _public(i), 'server': srv,
-                                'seconds': entry.get('seconds'), 'report': entry.get('report')})
+                                'seconds': entry.get('seconds'), 'report': entry.get('report'), 'gb': entry.get('gb')})
         gave_up = {i for i, p in problems.items() if i not in done and given_up(p)}
         failing = {i for i, p in problems.items() if i not in done and i not in gave_up}
         for i in sorted(gave_up):
@@ -77,6 +77,13 @@ def status(folder: FarmFolder) -> dict:
             rows.append({'name': row.name, 'group': row.group, 'items': n, 'done': len(done),
                          'running': len(run_here), 'given_up': len(gave_up),
                          'step': state if step else None})
+    # units too large for every server running
+    limits = [s['status'].get('limit_gb') for s in servers.values() if s['alive']]
+    large = []
+    if limits and None not in limits:
+        large = [{'row': row.name, 'index': i, 'mem_gb': x['mem_gb']} for row in folder.rows()
+                 for i, x in enumerate(row.items)
+                 if x.get('mem_gb', 0) > max(limits) and i not in snap[row.id][0]]
     # time left: time per cost of finished items (all servers) x the cost left / busy workers
     stats = {}
     for s in servers.values():
@@ -91,7 +98,7 @@ def status(folder: FarmFolder) -> dict:
         g['average_s'] = seconds / units if units else None
         g['left_s'] = g['cost_left'] * seconds / cost / busy if busy and cost else None
     return {'folder': folder.path, 'settings': settings, 'groups': groups, 'rows': rows,
-            'servers': servers, 'running': running, 'given_up': failed}
+            'servers': servers, 'running': running, 'given_up': failed, 'too_large': large}
 
 
 def _public(index: int):
@@ -145,7 +152,14 @@ def report(st: dict, show_running: bool = False, show_failed: bool = False,
         elif s['alive']:
             text = f'{len(stt.get("running", []))} of {stt.get("workers", "?")} workers busy, ' \
                    f'{stt.get("done_here", 0)} done here, {stt.get("state", "starting")}'
-            if stt.get('target', 0) < stt.get('asked', 0):
+            why = {'memory': 'no more: memory', 'measuring': 'more once it is known how much '
+                   'memory they need'}.get(stt.get('held'))
+            if stt.get('auto'):
+                if stt.get('capped_by'):
+                    why = f'at most {stt["target"]} until the units of {stt["capped_by"]} are finished'
+                text += f' (automatic{"; " + why if why else ""}), {stt["free_gb"]:.1f} of ' \
+                        f'{stt["total_gb"]:.0f} GB free'
+            elif stt.get('target', 0) < stt.get('asked', 0):
                 text += f' (started with {stt["asked"]} workers; lowered after workers died)'
         elif s['beat'] is not None:
             text = 'GONE without stopping; the others take its units over'
@@ -155,11 +169,17 @@ def report(st: dict, show_running: bool = False, show_failed: bool = False,
 
     if show_running and st['running']:
         out.append('\nRunning')
-        rt = [('', 'server', 'for', 'progress')]
+        rt = [('', 'server', 'for', 'memory', 'progress')]
         for r in sorted(st['running'], key=lambda r: -(r['seconds'] or 0))[:max_list]:
             unit = _unit(st, r['row'], r['index'])
-            rt.append((unit, r['server'] or '?', hms(r['seconds']), r['report'] or ''))
+            rt.append((unit, r['server'] or '?', hms(r['seconds']),
+                       f'{r["gb"]:.1f} GB' if r.get('gb') is not None else '-', r['report'] or ''))
         out += _table(rt)
+
+    if st['too_large']:
+        out.append(f'\nNEED A LARGER SERVER: {len(st["too_large"])}')
+        out += [f'  {_unit(st, x["row"], x["index"])}: {x["mem_gb"]:.0f} GB'
+                for x in st['too_large'][:max_list]]
 
     failed = st['given_up']
     if failed:
