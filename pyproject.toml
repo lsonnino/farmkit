@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "farmkit"
+version = "0.1.0.dev0"
+description = "Run one piece of work over many inputs on many servers that share only a folder"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools]
+packages = ["farmkit"]

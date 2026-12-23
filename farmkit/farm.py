@@ -1,0 +1,309 @@
+"""The public API: Farm.create, run, stop, status, check (DESIGN.md, section 10)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import select
+import signal
+import socket
+import sys
+import threading
+import time
+from dataclasses import dataclass
+
+from . import __version__, PROTOCOL, fs
+from .check import SILENT_S, report, status
+from .folder import LOGS, ROW_ORDERS, STARTS, FarmFolder, normalize_inputs, server_name
+from .master import Server, Timing
+from .memory import usable_cpus
+from .worker import check_worker_class, worker_class_name
+
+log = logging.getLogger('farmkit')
+
+
+@dataclass
+class RunResult:
+    """What run() returns. code: 0 = everything finished; 1 = failures left, stopped, or
+    left early (see state). For run(detach=True): the background server's pid and log."""
+    code: int
+    state: str
+    server: str
+    pid: int | None = None
+    log: str | None = None
+
+
+def _later(what: str, milestone: int):
+    raise NotImplementedError(f'{what} is not implemented yet (milestone {milestone}, DESIGN.md 14)')
+
+
+def _setup_logging():
+    """Show farmkit's messages if the program has not configured logging itself."""
+    if log.handlers or logging.getLogger().handlers:
+        if log.level == logging.NOTSET:
+            log.setLevel(logging.INFO)
+        return
+    h = logging.StreamHandler(sys.stdout)
+    h.setFormatter(logging.Formatter('[%(asctime)s] %(message)s', '%m-%d %H:%M:%S'))
+    log.addHandler(h)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+
+
+def _version_record(files):
+    if not files:
+        return None
+    h = hashlib.sha256()
+    names = []
+    for f in files:
+        with open(f, 'rb') as fh:
+            data = fh.read()
+        names.append(os.path.abspath(f))
+        h.update(os.path.basename(f).encode() + b'\0' + data + b'\0')
+    return {'files': names, 'hash': h.hexdigest()[:16]}
+
+
+def _same_class(saved: str, given: str) -> bool:
+    """A class run as a script is '__main__:Worker', imported it is 'module:Worker': compare
+    the modules only when both are known."""
+    sm, _, sq = saved.partition(':')
+    gm, _, gq = given.partition(':')
+    return sq == gq and (sm == gm or '__main__' in (sm, gm))
+
+
+class Farm:
+    """A farm, identified by its folder on a shared volume."""
+
+    def __init__(self, folder: str):
+        self.folder = FarmFolder(folder)
+        self.settings = self.folder.settings()          # (raises if it is not a farm)
+        if self.settings.get('protocol') != PROTOCOL:
+            raise RuntimeError(f'{self.folder.path} was made by farmkit with protocol '
+                               f'{self.settings.get("protocol")}; this is protocol {PROTOCOL}')
+
+    @property
+    def path(self) -> str:
+        return self.folder.path
+
+    # -- create ------------------------------------------------------------------------ #
+
+    @classmethod
+    def create(cls, folder: str, inputs, worker, args: dict | None = None, version=None,
+               max_errors: int = 2, max_deaths: int = 3, row_order: str = 'given',
+               start: str = 'sequential') -> 'Farm':
+        """Write a new farm into ``folder`` (created if needed; must not hold a farm).
+
+        inputs   a list of values or Items (each a row of its own), a list of Rows, or a
+                 dict {row name: [items]}. Everything is checked before anything is written.
+        worker   the FarmWorker subclass that will run the items.
+        args     JSON-serialisable keyword arguments for the worker's setup().
+        version  files whose content the results depend on (recorded; checked from
+                 milestone 6).
+        max_errors, max_deaths  failures of a unit before it is given up."""
+        check_worker_class(worker)
+        rows = normalize_inputs(inputs)
+        args = dict(args or {})
+        try:
+            json.dumps(args, allow_nan=False)
+        except (TypeError, ValueError) as e:
+            raise TypeError(f'args must be JSON-serialisable: {e}') from None
+        for name, v in (('max_errors', max_errors), ('max_deaths', max_deaths)):
+            if not (isinstance(v, int) and v >= 1):
+                raise ValueError(f'{name} must be an integer >= 1, not {v!r}')
+        if row_order not in ROW_ORDERS:
+            _later(f'row_order={row_order!r}', 4)
+        if start not in STARTS:
+            _later(f'start={start!r}', 4)
+        settings = {
+            'protocol': PROTOCOL, 'farmkit': __version__,
+            'created': time.strftime('%Y-%m-%d %H:%M:%S'), 'host': socket.gethostname(),
+            'worker': worker_class_name(worker),
+            'limits': {'max_errors': max_errors, 'max_deaths': max_deaths},
+            'row_order': row_order, 'start': start,
+            'version': _version_record(version),
+        }
+        FarmFolder(folder).write_new(settings, args, rows)
+        return cls(folder)
+
+    # -- run --------------------------------------------------------------------------- #
+
+    def run(self, worker, workers='auto', name: str | None = None, only=None,
+            retry_failed: bool = False, detach: bool = False, margin_gb=None,
+            max_workers=None, revalidate: bool = False, new_version: bool = False,
+            _timing: dict | None = None) -> RunResult:
+        """This server joins the farm and works until nothing is left, or it is stopped.
+
+        workers       a number, or "auto": one per usable CPU for now (memory-aware from
+                      milestone 5).
+        name          this server's name (default: the host name); unique among servers.
+        only          row names or shell-style patterns ("bfs-*"): only those, here.
+        retry_failed  try again the units that were given up.
+        detach        run in the background, logging to <folder>/logs/; returns at once.
+
+        Ctrl-C (or SIGTERM / SIGHUP): once = finish the running units and stop; twice = now."""
+        check_worker_class(worker)
+        given = worker_class_name(worker)
+        if not _same_class(self.settings['worker'], given):
+            raise TypeError(f'this farm was created with worker {self.settings["worker"]}, '
+                            f'not {given}')
+        if margin_gb is not None or max_workers is not None:
+            _later('margin_gb / max_workers (automatic workers)', 5)
+        if revalidate:
+            _later('revalidate', 6)
+        if new_version:
+            _later('new_version', 6)
+        auto = workers == 'auto'
+        if auto:
+            workers = usable_cpus()
+        elif not (isinstance(workers, int) and workers >= 1):
+            raise ValueError(f'workers must be a number >= 1 or "auto", not {workers!r}')
+        if isinstance(only, str):
+            only = [only]
+        name = server_name(name)
+        timing = Timing.of(_timing)
+        if detach:
+            return self._detach(worker, workers, auto, name, only, retry_failed, timing)
+        return self._run_here(worker, workers, auto, name, only, retry_failed, timing)
+
+    def _run_here(self, worker, workers, auto, name, only, retry_failed, timing,
+                  on_started=None) -> RunResult:
+        _setup_logging()
+        server = Server(self.folder, worker, name, workers, only=only,
+                        retry_failed=retry_failed, timing=timing)
+        server.on_started = on_started
+        if auto:
+            log.info('workers="auto": one per usable CPU (%d) for now; memory-aware workers '
+                     'come with milestone 5', workers)
+        restore = {}
+
+        def on_signal(_num, _frame):
+            server.signals += 1
+        if threading.current_thread() is threading.main_thread():
+            for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                restore[s] = signal.signal(s, on_signal)
+        try:
+            code, state = server.run()
+        finally:
+            for s, h in restore.items():
+                signal.signal(s, h)
+        return RunResult(code, state, name, os.getpid())
+
+    def _detach(self, worker, workers, auto, name, only, retry_failed, timing) -> RunResult:
+        """Double fork: the server runs in a new session, its output in a log file. Returns
+        once it has started (or failed to)."""
+        os.makedirs(self.folder.p(LOGS), exist_ok=True)
+        path = self.folder.p(LOGS, f'{name}-{time.strftime("%Y%m%d-%H%M%S")}.log')
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid:                                         # the caller
+            os.close(w)
+            os.waitpid(pid, 0)                          # (the middle process exits at once)
+            msg = b''
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([r], [], [], 1.0)
+                if ready:
+                    chunk = os.read(r, 65536)
+                    if not chunk:
+                        break
+                    msg += chunk
+            os.close(r)
+            text = msg.decode(errors='replace')
+            if text.startswith('ok '):
+                bg = int(text.split()[1])
+                print(f'server {name} runs in the background (pid {bg})\n'
+                      f'  log:      tail -f {path}\n'
+                      f'  progress: Farm({self.folder.path!r}).check()\n'
+                      f'  stop:     Farm({self.folder.path!r}).stop()', flush=True)
+                return RunResult(0, 'detached', name, bg, path)
+            raise RuntimeError(f'the background server did not start: '
+                               f'{text.partition(" ")[2] or "it exited at once"} (log: {path})')
+        # middle process
+        try:
+            os.close(r)
+            os.setsid()
+            if os.fork():
+                os._exit(0)
+            # the background server
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            null = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(null, 0)
+            os.dup2(fd, 1)
+            os.dup2(fd, 2)
+            os.close(fd)
+            os.close(null)
+            sys.stdout = os.fdopen(1, 'w', buffering=1)
+            sys.stderr = os.fdopen(2, 'w', buffering=1)
+            for h in list(log.handlers):                # (they point at the old streams)
+                log.removeHandler(h)
+
+            def started():
+                os.write(w, f'ok {os.getpid()}'.encode())
+                os.close(w)
+            code = 1
+            try:
+                code = self._run_here(worker, workers, auto, name, only, retry_failed, timing,
+                                      on_started=started).code
+            except BaseException as e:
+                import traceback
+                traceback.print_exc()
+                try:
+                    os.write(w, f'error {type(e).__name__}: {e}'.encode())
+                except OSError:
+                    pass
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(code)
+        except BaseException:
+            os._exit(1)
+
+    # -- stop, status, check ------------------------------------------------------------- #
+
+    def stop(self, now: bool = False, server: str | None = None, wait: bool = False,
+             timeout: float | None = None) -> list[str]:
+        """Ask every server (or one) to stop: by default once their running units are done;
+        ``now``: abandon them (they are released, not counted as failures). With ``wait``,
+        return when they have stopped (servers that went silent are not waited for).
+        Returns the names of the servers asked."""
+        live = [n for n, s in self.folder.servers().items() if s['alive']]
+        if server is not None and server not in live:
+            raise ValueError(f'{server} is not running (running: {", ".join(live) or "none"})')
+        self.folder.request_stop(server, now)
+        asked = [server] if server else live
+        if wait:
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while True:
+                left = [n for n, s in self.folder.servers().items()
+                        if n in asked and s['alive'] and (s['beat'] or 0) <= SILENT_S]
+                if not left:
+                    break
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError(f'still running: {", ".join(left)}')
+                time.sleep(0.5)
+        return asked
+
+    def status(self) -> dict:
+        """Progress as plain data (what check prints)."""
+        return status(self.folder)
+
+    def check(self, running: bool = False, failed: bool = False, file=None) -> str:
+        """Print (and return) the progress: units per group, rows, servers; with
+        ``running`` the units being computed, with ``failed`` all given-up units."""
+        text = report(self.status(), show_running=running, show_failed=failed)
+        print(text, file=file or sys.stdout, flush=True)
+        return text
+
+    # -- later milestones ---------------------------------------------------------------- #
+
+    def extend(self, inputs):
+        _later('extend', 6)
+
+    def reserve(self, items, owner):
+        _later('reserve', 6)
+
+    def release(self, owner):
+        _later('release', 6)
+
+    def adopt(self, items, worker):
+        _later('adopt', 6)
