@@ -264,6 +264,22 @@ class Volume(FolderTest):
         with mock.patch('farmkit.fs.read_owner', side_effect=blind_once):
             self.assertEqual(f.claim_is_dead(row.id, 0)[1], False)
 
+    def test_unit_that_cannot_be_recorded_is_computed_again(self):
+        f, s = self.make(2)
+        s.refresh()
+        row = s.rows[0]
+        w = mock.Mock(unit=(row, 0, s.take(row, 0)), alone=False, peak=0.0)
+        with mock.patch.object(f, 'mark_done', side_effect=OSError(5, 'no answer')), \
+                mock.patch.object(s.folder, 'mark_done', side_effect=OSError(5, 'no answer')):
+            s.on_result(w, 'done', 1.0, None, '')
+            self.assertIn(0, s.done[row.id])
+            with self.assertRaises(OSError):
+                s.settle(wait=True)
+        self.assertEqual(s.done[row.id], set())
+        s.t.refresh_s = 0
+        s.free_abandoned()                              # the claim was still ours
+        self.assertEqual(s.kind(row, 0), 'now')
+
     def test_claim_made_just_before_an_error_is_kept(self):
         f, s = self.make(1)
         s.refresh()

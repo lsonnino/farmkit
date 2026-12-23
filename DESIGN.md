@@ -469,6 +469,10 @@ atomic.**
 - **Stale views.** NFS clients remember for up to a minute which names exist. Before a
   verdict that costs something (recomputing a unit that may be done, declaring a server
   dead) farmkit changes the folder and looks again, which makes the client ask the volume.
+- **Recording in the background.** A master marks a unit done, then releases its claim, in
+  background threads, so that workers do not wait for these many small operations on a busy
+  volume. To the other servers a unit is always either taken or done. If recording fails,
+  the unit is taken for not done and computed again.
 - **Few reads.** A refresh lists `claims/`, `done/` and `problems/` once, then reads only
   the rows that have something there and are not finished, 16 at a time. Its cost follows
   the rows being worked on, not the size of the farm.
@@ -699,6 +703,8 @@ file operations are fast: set ages with `set_age` and wait for events, not for f
 Milestones, each with tests before the next. **Done: 1, 2** (22 Dec 2026),
 **3, 4, 5** (23 Dec 2026; milestones 3 and 4 also verified on two real
 servers with `tests/two_servers.py`; 5 only with simulated memory limits).
+**7, first half**: a trace analysis (13.1) runs on farmkit, with output identical to its
+single-machine version, also with servers killed and frozen; not yet on real servers.
 
 1. `fs.py`: atomic files, owned folders, locks with heartbeat and takeover.
 2. One server, fixed workers, flat inputs: create, run, check, stop, detach, retries.

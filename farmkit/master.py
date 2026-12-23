@@ -15,6 +15,7 @@ import os
 import signal
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from multiprocessing.connection import wait as mp_wait
 
@@ -152,6 +153,8 @@ class Server:
         self.needs = Needs()
         self.held = None                # why no more workers: None / 'memory' / 'measuring'
         self.capped_by = None           # key of the units that lowered self.target
+        self.recorder = ThreadPoolExecutor(8, thread_name_prefix='farmkit-record')
+        self.recording: list = []       # (RowSpec, index, future) of finished units
         self.row_fails: dict[str, int] = {}     # failures in a row here, per row
         self.left_rows: set = set()     # rows this server leaves to the others
         self.refreshed = None
@@ -438,7 +441,38 @@ class Server:
             if rc is not None:
                 return rc
 
+    def record(self, row: RowSpec, index: int, token: str, solved: list, info: dict) -> None:
+        """Record a finished unit in the background: these are many operations, and on a busy
+        volume the workers would wait for them. The order counts: marked done first, claim
+        released last, so to the others the unit is always either taken or done."""
+        def work():
+            self.folder.mark_done(row.id, index, **info)
+            for i in solved:
+                self.folder.clear_problem(row.id, i)
+            self.folder.unclaim(row.id, index, token)
+        self.recording.append((row, index, self.recorder.submit(work)))
+
+    def settle(self, wait: bool = False, row: RowSpec | None = None) -> None:
+        """Look at what was recorded (``wait``: until all, or all of ``row``, is). What could
+        not be is taken for not done, and the error raised: the claim is still ours, so
+        free_abandoned frees the unit and it is computed again."""
+        error, left = None, []
+        for x in self.recording:
+            r, index, future = x
+            if not (future.done() or wait and (row is None or r is row)):
+                left.append(x)
+            elif future.exception():
+                error = future.exception()
+                self.done[r.id].discard(index)
+                self.claimed[r.id].add(index)
+                log.warning('WARNING: could not record that %s is done (%s): it will be computed '
+                            'again', _fmt_unit(r, index), error)
+        self.recording = left
+        if error:
+            raise error
+
     def step(self):
+        self.settle()
         if self.due('lock', self.t.lock_s):
             self.keep_claims()
         if self.signals or self.failure or self.due('stop', self.t.stop_s):
@@ -532,6 +566,7 @@ class Server:
 
     def nothing_running(self):
         """No worker busy or starting: is the run over for this server?"""
+        self.settle(wait=True)
         self.refresh(self.t.idle_refresh_s)
         if self.has_any_free():
             self.waiting = False
@@ -596,6 +631,7 @@ class Server:
             self.drop(row, index, token)
             return None
         if index == STEP:
+            self.settle(wait=True, row=row)
             done = {i for i in self.folder.done_in(row.id) if i < len(row)}
             if len(done) < len(row):        # an item was found unusable since we looked
                 self.done[row.id] = done
@@ -805,17 +841,19 @@ class Server:
         what = _fmt_unit(row, index)
         if outcome == 'done':
             self.good += 1
-            self.folder.mark_done(row.id, index, seconds=round(seconds, 3), server=self.name,
-                                  peak_gb=peak, time=time.strftime('%Y-%m-%d %H:%M:%S'))
             self.done[row.id].add(index)
             self.failed_here.discard((row.id, index))
             self.row_fails[row.id] = 0
             self.needs.measure(row, index, peak, finished=True)
             # A record of an item found unusable stays until its row is finished.
-            for i in list(self.problems[row.id]) if index == STEP else [index]:
-                if index == STEP or not self.problems[row.id].get(i, {}).get('invalid'):
-                    if self.problems[row.id].pop(i, None):
-                        self.folder.clear_problem(row.id, i)
+            solved = [i for i, p in self.problems[row.id].items()
+                      if index == STEP or i == index and not p.get('invalid')]
+            for i in solved:
+                del self.problems[row.id][i]
+            self.record(row, index, token, solved, dict(
+                seconds=round(seconds, 3), server=self.name, peak_gb=peak,
+                time=time.strftime('%Y-%m-%d %H:%M:%S')))
+            self.claimed[row.id].discard(index)
             if index == STEP:
                 log.info('%s is finished', row.name)
             else:
@@ -824,6 +862,7 @@ class Server:
                 for k, v in (('units', 1), ('seconds', seconds),
                              ('cost', row.items[index].get('cost', 1.0))):
                     s[k] = round(s.get(k, 0) + v, 3)
+            return
         elif outcome == 'full':
             self.leave(f'the disk is full ({_last_line(text)})')
         elif self.folder.claim_owner(row.id, index).get('token') != token:
@@ -934,6 +973,11 @@ class Server:
             if w.proc.is_alive():
                 self.kill(w)
         self.workers = []
+        try:
+            self.settle(wait=True)
+        except OSError:
+            pass                                # (logged)
+        self.recorder.shutdown()
         self.write_status(state)
 
 
