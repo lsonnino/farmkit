@@ -11,6 +11,7 @@ Each item is a dict; keys select a behaviour, so one class covers many test case
   pids     append this worker's pid to this file at the start
   append   append the item's id to this file at the start
   runs     create a file <id>.<random> in this folder at the start
+  pause    seconds to wait before taking that memory
   gb       hold this much memory while running;  child_gb: in a child process instead
   touch    create this file (to let a later retry of another item succeed)
 """
@@ -44,6 +45,7 @@ class Echo(FarmWorker):
                     f.write(f'{text}\n')
         if item.get('runs'):
             open(os.path.join(item['runs'], f'{item["id"]}.{uuid.uuid4().hex}'), 'w').close()
+        time.sleep(item.get('pause', 0))
         hold = bytearray(b'x') * int(1e9 * item.get('gb', 0))
         if item.get('child_gb'):
             subprocess.run([sys.executable, '-c', 'import sys, time; x = bytearray(b"x") * '

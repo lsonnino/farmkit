@@ -99,7 +99,9 @@ Rows can be added after `create` (`extend`), also while servers are running; the
 the new rows up. Rules:
 
 - Inputs are **append-only**, stored as numbered generations (`inputs/0001.json`,
-  `inputs/0002.json`, ...). Masters re-read the folder for new generations periodically.
+  `inputs/0002.json`, ...), one `extend` at a time (a lock). Masters look for new ones
+  whenever they look at what the others did, and once more before they leave.
+- Servers that have finished do not come back for rows added later: `run` again.
 - Existing rows never change: no items added to, removed from or edited in a row. A row
   that is wrong is added again under another name.
 
@@ -205,7 +207,9 @@ What farmkit assumes. Breaking it gives wrong results, not errors.
    rename); farmkit exports `atomic_open` for this.
 3. **State is a cache** (4.2).
 4. **`validate` is cheap**, changes nothing, and answers the same on every server.
-5. **Same meaning everywhere.** Items, paths and the code are the same on every server
+5. **`validate` also holds after `done`.** `run(revalidate=True)` and `adopt` may ask about any
+   finished item. If `done` removes the items' outputs, `validate` must say `True` from then on.
+6. **Same meaning everywhere.** Items, paths and the code are the same on every server
    (code is checked, section 11).
 
 ---
@@ -260,7 +264,14 @@ stateDiagram-v2
 - before a row's done step, on every item of the row (5.4);
 - right after `run` returns 0: an item that returns 0 but does not validate is an error;
 - on every finished item at start-up with `run(revalidate=True)`, for outputs deleted or
-  written by older code. Opt-in, as it may read thousands of files.
+  written by older code. Opt-in, as it may read thousands of files;
+- on units computed elsewhere, by `adopt` (10.4).
+
+`revalidate` runs in worker processes, before the server takes any work. What it refuses is
+looked at again after 65 s, then computed again **without counting an error**: the item was
+fine once, and this happens once per run, so it cannot loop (and with `max_errors=1` an error
+would give it up). The done step of its row is undone first, under its claim: it was made from
+that item. Other servers that are running may take the row for finished and not help with it.
 
 `validate` must answer `True` or `False`; no answer (a forgotten `return`) is an error. If it
 raises, the output is unusable, except for errors of the file system other than a missing
@@ -316,12 +327,13 @@ flowchart LR
   inputs/0001.json ...           input generations, append-only (3.3)
   servers/<server>.lock/         a running server: owner.json, its heartbeat
   servers/<server>.json          what it is doing, for check (written every ~10 s)
-  claims/<row>/<index>/          one owned folder per unit being computed
+  claims/<row>/<index>/          one owned folder per unit being computed, or reserved (10.4)
   claims/<row>/row/              ... the row's done step
   done/<row>/<index>             finished items (small JSON: seconds, server, time)
   done/<row>/row                 the row's done step finished
   problems/<row>/<index>.json    deaths and errors of a unit, last message, server, time
   stop/ALL.json, stop/<server>.json   stop requests
+  create.lock/, extend.lock/, version.lock/   held for a moment while those change
   logs/<server>-<time>.log       output of detached servers
 ```
 
@@ -334,7 +346,8 @@ happens anyway (contract 2), nothing breaks.
 version, code version (section 11), limits (5.2), ordering (7.2), the import path of the
 worker class (`module:Class`, used to refuse a different class, and later by a command-line
 `run`, section 16), creation time and host.
-A server whose farmkit or code differs is refused.
+A server whose farmkit or code differs is refused. Only the code version can change later
+(`run(new_version=True)`).
 
 Per-server choices are **not** stored there: number of workers, memory margin, filters,
 server name.
@@ -552,8 +565,10 @@ Farm(folder).check()                     # anywhere, no user code: prints the re
 Farm(folder).status()                    # the same as plain data
 Farm(folder).stop(now=False)
 Farm(folder).extend(more_rows)           # append rows (3.3)
-Farm(folder).reserve(items, owner="gpubox"); Farm(folder).release("gpubox")
-Farm(folder).adopt(items, Worker)        # validate, then mark done (results copied back)
+Farm(folder).reserve(units, "gpubox")    # computed elsewhere (10.4); returns what it got
+Farm(folder).reserved("gpubox")          # what it still holds
+Farm(folder).adopt(units, Worker)        # validate, then mark done (results copied back)
+Farm(folder).release("gpubox")           # give back the rest
 ```
 
 `run()` takes the per-server choices:
@@ -592,14 +607,26 @@ running and extending a farm go through the Python API; their command line is fu
 4. Running units (`--running`): server, time so far, latest `report()` text.
 5. Given-up units: last line of their error, and the path of the full record.
 6. Units that no live server can take (too large for every server seen).
+7. Reserved units, per owner.
 
 ### 10.4 Reservations: work done elsewhere
 
-For a machine that cannot see the shared folder: `reserve(items, owner)` marks units as
-taken by an owner with no heartbeat (never stale), so no server starts them. The project
-copies what is needed to the other machine and may run a farm of its own there. When
-results come back, the project copies them into place and calls `adopt(items)`, which
-validates them and marks the valid ones done; `release(owner)` gives back the rest.
+For a machine that cannot see the shared folder. `units` is a list of row names, shell-style
+patterns and `(row name, index)` pairs.
+
+1. `reserve(units, owner)` keeps units from being computed here. What is done, running or
+   reserved by another owner is left out: only what it returns belongs to the owner.
+   Reserving the same again is harmless.
+2. The project copies what is needed to the other machine, and may run a farm of its own there.
+3. When results come back, the project copies them into place and calls `adopt(units, Worker)`.
+   It validates each unit in worker processes, marks the usable ones done (whether they were
+   reserved, pending or given up), and returns what it adopted, what was done already, and why
+   it refused the others, which stay as they were. A class without `validate` is refused.
+4. `release(owner)` gives back the rest, and `run` does it, and the done steps.
+
+A reservation is a claim without a server, with the owner's name instead: so it excludes
+everybody by the same atomic rename as any claim, and it never goes stale. Servers do not wait
+for reserved units: when only those are left they end with code 1 ("reserved units left").
 Copying files is the project's job, not farmkit's.
 
 ---
@@ -608,13 +635,19 @@ Copying files is the project's job, not farmkit's.
 
 Servers must run the same code, or results differ silently.
 
-- `farm.json` records a hash of the files given in `version=` (the user lists them: farmkit
-  cannot see what a function imports), plus farmkit's own version and protocol version.
-- A server whose hash differs is refused while others are running. When none is running,
-  it is refused too unless `run(new_version=True)` acknowledges the change.
-- A worker checks the hash when it starts. If the files changed under a running server, the
-  worker tells the master, which starts no more workers and leaves when the running ones
-  end.
+- `farm.json` records a hash of each file given in `version=` (the user lists them: farmkit
+  cannot see what a function imports) and one of farmkit's own source. Files are recorded
+  relative to the folder of the worker's module, as the project may be somewhere else on
+  another server. The message of a refusal names the files that differ.
+- A server that differs is refused. `run(new_version=True)` makes its code the farm's, but only
+  if no other server is running. What is finished is kept (`revalidate` can look at it). The
+  list of files stays the one given at create.
+- The check comes **after** signing in, one server at a time (`version.lock`): a server that
+  changes the version either sees an older one signed in, and is refused, or has recorded the
+  new version before the other looks.
+- Every worker checks again when it starts, as it has just imported the files. If they changed
+  under a running server, it computes nothing, and the server leaves when its running units
+  end. Workers that started before the change go on with what they imported.
 
 ---
 
@@ -667,7 +700,7 @@ Servers must run the same code, or results differ silently.
   raises, the server leaves.
 - A server with too little memory for the 90 GB simulations leaves them to others (7.1).
 - Packing simulations for an offline machine: `reserve`, copy, run there, copy back,
-  `adopt` (10.4).
+  `adopt` (10.4). This needs a `validate`.
 - Adding capacities to a running campaign: `extend`.
 
 ---
@@ -688,6 +721,9 @@ farmkit/                 (the future repository)
     master.py            scheduling loop, worker handling, stop, signals
     worker.py            worker process, FarmWorker, orphan watch
     auto.py              what units need in memory: estimates and measurements
+    version.py           hashes of the code, and what differs
+    bulk.py              validating many items at once, in worker processes
+    away.py              units computed elsewhere: reserve, release, adopt
     memory.py            free/total memory with cgroups, process-tree peaks, usable CPUs
     check.py             progress report
     cli.py               python -m farmkit check / stop
@@ -703,7 +739,8 @@ file operations are fast: set ages with `set_age` and wait for events, not for f
 
 Milestones, each with tests before the next. **Done: 1, 2** (22 Dec 2026),
 **3, 4, 5** (23 Dec 2026; milestones 3 and 4 also verified on two real
-servers with `tests/two_servers.py`; 5 only with simulated memory limits).
+servers with `tests/two_servers.py`; 5 with simulated memory limits, and on one real
+machine), **6** (24 Dec 2026, on one machine).
 **7, first half**: a trace analysis (13.1) runs on farmkit, with output identical to its
 single-machine version, also with servers killed and frozen; not yet on real servers.
 

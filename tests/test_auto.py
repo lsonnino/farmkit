@@ -243,7 +243,7 @@ class Runs(FarmTest):
         """A small unit is measured first, so the large ones all start on the strength of it:
         some are given up before memory runs out, none is counted as failed, all get done."""
         farm = self.create([dict(id='i0', out=self.out, sleep=0.5)]
-                           + [dict(id=f'i{k}', out=self.out, gb=0.45, sleep=2) for k in range(1, 5)])
+                           + [dict(id=f'i{k}', out=self.out, gb=0.45, sleep=2, pause=3) for k in range(1, 5)])
         with self.assertLogs('farmkit', 'INFO') as logs:
             self.assertEqual(self.run_auto(farm).code, 0)
         text = '\n'.join(logs.output)
