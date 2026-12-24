@@ -1,4 +1,4 @@
-"""End-to-end tests of milestone 2: one server, fixed workers (DESIGN.md, 14)."""
+"""End-to-end tests with one server and a fixed number of workers."""
 import json
 import logging
 import os
@@ -242,11 +242,21 @@ class Stopping(FarmTest):
         self.wait_stopping(farm)
         self.let_go()
         proc.join(90)
-        self.assertEqual(fs.read_json(res)['state'], 'stopped')
+        self.assertEqual(fs.read_json(res), {'code': 1, 'state': 'stopped'})
         self.assertEqual(len(self.results()), 2)                # exactly the running ones
         self.assertEqual(self.claims_left(), [])
         self.assertEqual(farm.run(Echo, workers=3, _timing=FAST).code, 0)
         self.assertEqual(len(self.results()), 6)
+
+    def test_stopped_with_nothing_left_is_a_success(self):
+        farm = self.create(self.items(2, wait=self.go))
+        proc, res = self.serve(workers=2)
+        self.wait_running(farm, 2)
+        farm.stop()
+        self.wait_stopping(farm)
+        self.let_go()
+        proc.join(90)
+        self.assertEqual(fs.read_json(res), {'code': 0, 'state': 'stopped'})
 
     def test_stop_now_releases_without_counting(self):
         farm = self.create(self.items(3, wait=self.go))         # (never let go)

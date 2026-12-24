@@ -47,11 +47,14 @@ class FarmWorker:
     Attributes set by farmkit before each ``run``:
       unit      (row name, index) of the item being computed ((row name, None) in ``done``)
       previous  (row name, index) of the item this worker last finished successfully, or
-                None after start-up, after an error or after a done step. Reuse state kept from that item only
-                if it is the predecessor you need: farmkit does not promise it.
+                None after start-up, after an error or after a done step. Reuse state kept from
+                that item only if it is the predecessor you need: farmkit does not promise it.
+    and before ``setup``:
+      farm_folder  the farm's folder, as this server sees it
     """
     unit = None
     previous = None
+    farm_folder = None
 
     def setup(self, **args):
         """Called once, after the worker process starts, with the farm's ``args``. Build
@@ -66,8 +69,8 @@ class FarmWorker:
         """Optional: can the output of this finished item be used? Must be cheap, change
         nothing, and answer the same on every server. Called after each successful ``run``,
         on every item of a row before ``done``, and for run(revalidate=True) and adopt() at any
-        time, also after ``done``: if that removes the items' outputs, say True then. An item found unusable is computed
-        again, and counts one error. Raising means unusable too, except for errors of the
+        time, also after ``done``: if that removes the items' outputs, say True then. An item
+        found unusable is computed again, and counts one error (not with revalidate). Raising means unusable too, except for errors of the
         file system other than a missing file: those say nothing about the output."""
         return True
 
@@ -150,7 +153,7 @@ def _watch_master(master_pid: int) -> None:
 
 
 def worker_main(conn, cls, args: dict, master_pid: int, report_s: float = REPORT_S,
-                version: dict | None = None) -> None:
+                version: dict | None = None, folder: str | None = None) -> None:
     """Body of a worker process. ``version``: the farm's; the files may have changed since the
     master started, and this process has just imported them."""
     os.setsid()                                 # own session and process group
@@ -164,7 +167,7 @@ def worker_main(conn, cls, args: dict, master_pid: int, report_s: float = REPORT
         if changed:
             conn.send(('changed', ', '.join(changed)))
             _exit(EXIT_SETUP)
-        _serve(conn, cls, args, report_s)
+        _serve(conn, cls, args, report_s, folder)
     except (EOFError, BrokenPipeError, ConnectionResetError):
         _exit(1)                                # the master is gone
     _exit(0)
@@ -226,8 +229,9 @@ def _step(w: FarmWorker, row: DoneRow, recheck_s: float = 0.0):
     return *_outcome('done', w.done(row)), []
 
 
-def _serve(conn, cls, args, report_s):
+def _serve(conn, cls, args, report_s, folder):
     w = cls()
+    w.farm_folder = folder
     try:
         w.setup(**args)
     except BaseException:

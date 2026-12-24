@@ -24,8 +24,8 @@ log = logging.getLogger('farmkit')
 
 @dataclass
 class RunResult:
-    """What run() returns. code: 0 = everything finished; 1 = failures left, stopped, or
-    left early (see state). For run(detach=True): the background server's pid and log."""
+    """What run() returns. code: 0 = everything is finished; 1 = something is left
+    (given up, reserved, stopped; see state). For run(detach=True): the background server's pid and log."""
     code: int
     state: str
     server: str
@@ -52,6 +52,11 @@ def _same_class(saved: str, given: str) -> bool:
     sm, _, sq = saved.partition(':')
     gm, _, gq = given.partition(':')
     return sq == gq and (sm == gm or '__main__' in (sm, gm))
+
+
+def _file_of(cls) -> str | None:
+    path = getattr(sys.modules.get(cls.__module__), '__file__', None)
+    return os.path.abspath(path) if path else None
 
 
 class Farm:
@@ -105,6 +110,7 @@ class Farm:
             'protocol': PROTOCOL, 'farmkit': __version__,
             'created': time.strftime('%Y-%m-%d %H:%M:%S'), 'host': socket.gethostname(),
             'worker': worker_class_name(worker),
+            'worker_file': _file_of(worker),        # (where the command line looks for it)
             'limits': {'max_errors': max_errors, 'max_deaths': max_deaths},
             'row_order': row_order, 'start': start, 'done_step': has_step(worker),
             'version': code.record(worker, version),
@@ -209,8 +215,8 @@ class Farm:
                 bg = int(text.split()[1])
                 print(f'server {name} runs in the background (pid {bg})\n'
                       f'  log:      tail -f {path}\n'
-                      f'  progress: Farm({self.folder.path!r}).check()\n'
-                      f'  stop:     Farm({self.folder.path!r}).stop()', flush=True)
+                      f'  progress: farmkit check {self.folder.path}   or Farm(folder).check()\n'
+                      f'  stop:     farmkit stop {self.folder.path}   or Farm(folder).stop()', flush=True)
                 return RunResult(0, 'detached', name, bg, path)
             raise RuntimeError(f'the background server did not start: '
                                f'{text.partition(" ")[2] or "it exited at once"} (log: {path})')
@@ -307,9 +313,10 @@ class Farm:
         """The units reserved by ``owner`` (default: by anybody)."""
         return [(row.name, i) for row, i, _o in away.reserved(self.folder, owner)]
 
-    def release(self, owner: str) -> list[tuple]:
-        """Give back what ``owner`` has reserved. Returns those units."""
-        return away.release(self.folder, owner)
+    def release(self, owner: str, units=None) -> list[tuple]:
+        """Give back what ``owner`` has reserved, or only what it has of ``units`` (as in
+        reserve). Returns those units."""
+        return away.release(self.folder, owner, units)
 
     def adopt(self, units, worker, workers: int = 4) -> away.Adopted:
         """Take over results computed elsewhere and copied into place: validate() each unit, in

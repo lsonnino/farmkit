@@ -1,4 +1,4 @@
-"""Milestone 5: as many workers as the memory allows. The memory of the machine is simulated
+"""As many workers as the memory allows. The memory of the machine is simulated
 (total minus what the workers really hold), so the tests do not depend on it."""
 import os
 import subprocess

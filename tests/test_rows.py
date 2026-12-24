@@ -1,4 +1,4 @@
-"""Milestone 4: affinity, order and start policies, validate, the done step."""
+"""Rows: affinity, order and start policies, validate, the done step."""
 import os
 import random
 import signal

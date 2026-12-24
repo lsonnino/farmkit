@@ -61,8 +61,11 @@ def reserved(folder: FarmFolder, owner: str | None = None) -> list:
                 if o.get('reserved') and owner in (None, o['reserved'])]
 
 
-def release(folder: FarmFolder, owner: str) -> list:
+def release(folder: FarmFolder, owner: str, which=None) -> list:
     held = reserved(folder, owner)
+    if which is not None:
+        units = {(row.id, i) for row, i in folder.units(which)}
+        held = [x for x in held if (x[0].id, x[1]) in units]
     with ThreadPoolExecutor(READERS) as pool:
         gone = pool.map(lambda x: folder.unclaim(x[0].id, x[1], x[2]['token']), held)
         return _name((row, i) for (row, i, _o), ok in zip(held, gone) if ok)
@@ -81,7 +84,8 @@ def adopt(folder: FarmFolder, which, cls, workers: int) -> Adopted:
     out.already = _name((row, i) for row, i in units if i in done[row.id])
     units = [(row, i) for row, i in units if i not in done[row.id]]
     verdicts = validate_all(cls, folder.args(), saved,
-                            [(row.name, i, row.items[i]['value']) for row, i in units], workers)
+                            [(row.name, i, row.items[i]['value']) for row, i in units], workers,
+                            folder=folder.path)
 
     def settle(x):
         (row, i), (state, why) = x

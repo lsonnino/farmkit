@@ -1,4 +1,4 @@
-"""Several servers on one farm (milestone 3). Masters are processes with different names;
+"""Several servers on one farm. Masters are processes with different names;
 the stale limit is shortened so that a frozen server is given up within seconds."""
 import os
 import random

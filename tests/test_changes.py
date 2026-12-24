@@ -1,4 +1,4 @@
-"""Milestone 6: what may change in a farm after create: more rows, units computed elsewhere,
+"""What may change in a farm after create: more rows, units computed elsewhere,
 finished items that are not usable any more, new code."""
 import importlib
 import logging
@@ -126,7 +126,7 @@ class Elsewhere(RowsTest):
         self.assertEqual(got.already, [('b', 1)])
         self.assertEqual(list(got.refused), [('a', 2)])
         self.assertEqual(farm.reserved(), [('a', 2), ('b', 0)])     # refused: still reserved
-        self.assertEqual(farm.release('box'), [('a', 2)])
+        self.assertEqual(farm.release('box', ['a', 'b']), [('a', 2)])      # b is not the box's
         self.assertEqual(farm.release('box'), [])
         self.assertEqual(self.run_farm(farm).code, 1)
         self.assertEqual(self.export('a'), '0 1 3')

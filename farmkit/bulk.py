@@ -11,7 +11,7 @@ from .worker import worker_main
 
 
 def validate_all(cls, args: dict, version: dict, units: list, workers: int,
-                 stopped=lambda: False) -> list | None:
+                 stopped=lambda: False, folder: str | None = None) -> list | None:
     """For each of ``units`` [(row name, index, value)]: ('ok', None), ('bad', why), or
     ('unknown', why) when validate() could not tell. None if ``stopped()``.
     Raises RuntimeError if a worker cannot start or dies."""
@@ -21,7 +21,8 @@ def validate_all(cls, args: dict, version: dict, units: list, workers: int,
     try:
         for _ in range(min(workers, len(units))):
             here, there = ctx.Pipe()
-            proc = ctx.Process(target=worker_main, args=(there, cls, args, os.getpid(), 0.5, version))
+            proc = ctx.Process(target=worker_main, args=(there, cls, args, os.getpid(), 0.5, version,
+                                                          folder))
             proc.start()
             there.close()
             busy[here] = [proc, None]

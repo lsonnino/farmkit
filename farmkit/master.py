@@ -180,7 +180,7 @@ class Server:
 
     def run(self) -> tuple[int, str]:
         """Join the farm and work until there is nothing left or it is stopped. Returns
-        (exit code, final state): 0 = all finished; 1 = failures left, or left early."""
+        (exit code, final state): 0 = all finished; 1 = something is left."""
         if not self.lock.try_acquire():
             o = fs.read_owner(self.lock.path)
             beat = fs.heartbeat_age(self.lock.path)
@@ -270,7 +270,7 @@ class Server:
         def verdicts():
             return zip(units, validate_all(self.cls, self.args, self.version,
                                            [(r.name, i, r.items[i]['value']) for r, i in units], n,
-                                           self.asked_to_stop) or ())
+                                           self.asked_to_stop, self.folder.path) or ())
         found = list(verdicts())
         for (row, i), (state, why) in found:
             if state == 'unknown':
@@ -582,7 +582,9 @@ class Server:
             self.kill_busy('stopped now')
             return 1
         if self.stopping and not self.busy() and not self.starting():
-            return 1 if self.failure else 0
+            self.settle(wait=True)
+            left = any(len(self.done[r.id]) < len(r) + self.has_step for r in self.rows)
+            return int(bool(self.failure or left))
         if not self.stopping and self.due('abandoned', self.t.abandoned_s):
             self.free_abandoned()
         if self.auto:
@@ -706,8 +708,8 @@ class Server:
         failed = [(row, i) for row in self.rows for i, p in self.problems[row.id].items()
                   if self.given_up(p) and i not in self.done[row.id] and (row.id, i) not in self.away]
         if failed:
-            log.info('finished, except for %d unit(s) given up (see check; retry with '
-                     'run(retry_failed=True))', len(failed))
+            log.info('finished, except for %d unit(s) given up (see check; run with '
+                     'retry_failed tries them again)', len(failed))
         left = [r.name for r in self.rows if r.id in self.left_rows
                 and len(self.done[r.id]) < len(r) + self.has_step]
         if left:
@@ -720,8 +722,8 @@ class Server:
             log.info('finished, except for %d unit(s) that need a server with more memory: %s',
                      len(large), ', '.join(large[:10]) + (' ...' if len(large) > 10 else ''))
         if reserved:
-            log.info('finished, except for %d unit(s) reserved by %s (then adopt() or release(), '
-                     'and run() again)', len(reserved), ', '.join(sorted({o['reserved'] for o in owners})))
+            log.info('finished, except for %d unit(s) reserved by %s (then adopt or release them, '
+                     'and run again)', len(reserved), ', '.join(sorted({o['reserved'] for o in owners})))
         if failed or left or large or reserved:
             if not (failed or left or large):
                 self.ending = 'reserved units left'
@@ -878,7 +880,7 @@ class Server:
         parent, child = self.ctx.Pipe()
         proc = self.ctx.Process(target=worker_main, name=f'farmkit-worker-{self.next_id}',
                                 args=(child, self.cls, self.args, os.getpid(), self.t.report_s,
-                                      self.version))
+                                      self.version, self.folder.path))
         proc.start()
         child.close()
         self.workers.append(WorkerHandle(self.next_id, proc, parent, plan=plan))

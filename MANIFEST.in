@@ -1,0 +1,4 @@
+include DESIGN.md CONTRIBUTING.md LICENSE
+graft docs
+graft tests
+global-exclude __pycache__ *.py[cod]

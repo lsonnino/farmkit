@@ -1,13 +1,33 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "farmkit"
-version = "0.1.0.dev0"
-description = "Run one piece of work over many inputs on many servers that share only a folder"
+dynamic = ["version"]
+description = "Run one piece of work over many inputs, on many servers that share only a folder"
+readme = "README.md"
 requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Lorenzo Sonnino" }]
+keywords = ["batch", "distributed", "parallel", "nfs", "job queue", "hpc"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Distributed Computing",
+]
 dependencies = []
+
+[project.scripts]
+farmkit = "farmkit.cli:main"
 
 [tool.setuptools]
 packages = ["farmkit"]
+
+[tool.setuptools.dynamic]
+version = { attr = "farmkit.__version__" }

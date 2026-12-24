@@ -5,13 +5,9 @@ same time. The servers share nothing but a folder on a shared volume (NFS or sim
 daemon, no network ports, no scheduler. A server can join or leave at any time, and the
 others take over the work of a server that crashed.
 
-This document is the reference for building farmkit: what it does, the contract it asks of
-its users, how it works inside, and what is left for later. Keep it up to date as
-decisions change.
-
-**Status.** Everything in this document was reviewed and agreed on 22 Dec 2026, except
-what is marked *[future work]* (collected in section 16). Section 15 records how the points
-left open were decided. Values marked as starting values are expected to be tuned.
+This document is for those who work on farmkit: what it promises, how it works inside, and why.
+To use it, read the [user guide](docs/guide.md). Keep this up to date: a change of behaviour starts
+here. The comments in the code refer to its section numbers, so do not renumber them.
 
 ---
 
@@ -32,8 +28,7 @@ Non-goals
 
 - No compatibility with earlier farms: every farm is created fresh.
 - No cluster scheduler integration (SLURM etc.), no network transport, no Windows.
-  Linux only, because liveness and memory readings come from `/proc` and cgroups
- .
+  Linux only, because liveness and memory readings come from `/proc` and cgroups.
 - farmkit does not know what a unit of work is, what its outputs are, or where they go.
 
 ---
@@ -62,7 +57,7 @@ flowchart TB
   end
   M1 <--> F[("shared folder")]
   M2 <--> F
-  C["farm check / farm stop<br/>(any machine)"] --> F
+  C["farmkit check / farmkit stop<br/>(any machine)"] --> F
 ```
 
 ---
@@ -164,7 +159,8 @@ class Worker(FarmWorker):
   method, which imports it by name.
 - Optional methods that are not overridden are simply skipped (no validation; no done step).
 - `run` must return exactly 0 or 1 (`True`, `False`, `None` or anything else is an error:
-  a forgotten `return` must not count as success). Before each call farmkit sets
+  a forgotten `return` must not count as success). `self.farm_folder` is the farm's folder, as
+  this server sees it. Before each call farmkit sets
   `self.unit`, the `(row name, index)` being computed, and `self.previous` (4.2).
 - Workers are not `multiprocessing` daemons, so `run()` may itself use `multiprocessing`.
 
@@ -188,12 +184,29 @@ idle one asking for work, and it gets i+1 if i+1 is still free (affinity, sectio
 can call `self.report("1234/5678 kernels")` while it runs; the master stores the latest
 text in the server's status file and `check` shows it next to the running item.
 
-### 4.4 Running commands instead of Python *[future work]*
+### 4.4 Running commands instead of Python
 
-For work that is a shell command (a simulator, a script), a ready-made worker runs one
-command per item and maps the outcome to states: exit 0 → done, other exit code → error,
-killed by a signal → crashed. The command runs in the worker's process group, so stopping
-or losing the worker stops it too (section 9.3).
+For work that is a program or script, `Command` runs one command per item, so that the command
+line (10.2) needs no Python at all:
+
+```
+farmkit create /shared/farm --inputs files.txt --creates {}.gz -- gzip -k {}
+```
+
+- `{}` is the item, `{key}` a field of an item that is a dict; `{{}}` and `{{key}}` stand for
+  themselves, any other brace is left alone. Every item is checked for its fields at create.
+- **No shell** in between: an item with spaces or `$` in it cannot do harm. Who needs a shell calls
+  one, with the item as its argument. The item is also in the environment (`FARMKIT_ITEM` as
+  JSON, `FARMKIT_ROW`, `FARMKIT_INDEX`).
+- Exit code 0 is done, another one an error, shown with the last line of output. Killed by
+  SIGKILL is a death (5.1), as that is usually the system running out of memory.
+- Output goes to `output/<row>/<index>.log` in the farm folder; its last line is the progress
+  that `check` shows.
+- The command runs in the worker's process group, so stopping or losing the worker stops it too
+  (9.3). It runs in the folder where the farm was created, on every server. A server without
+  that folder or without the program leaves instead of failing every item.
+- With `--creates PATH` (`CheckedCommand`) an item is done only if that file exists; `revalidate`
+  and `adopt` need it.
 
 ### 4.5 The contract
 
@@ -249,7 +262,7 @@ stateDiagram-v2
 - A unit that **failed on a server** is tried again by that server only once nothing else is
   left for it there: a passing problem gets time to pass, and other servers go first.
 
-### 5.2 Limits *[starting values]*
+### 5.2 Limits
 
 | | default | |
 |---|---|---|
@@ -335,6 +348,7 @@ flowchart LR
   stop/ALL.json, stop/<server>.json   stop requests
   create.lock/, extend.lock/, version.lock/   held for a moment while those change
   logs/<server>-<time>.log       output of detached servers
+  output/<row>/<index>.log       output of commands (4.4)
 ```
 
 What is finished is what is in `done/`. Claims only prevent computing a unit twice; if it
@@ -344,8 +358,8 @@ happens anyway (contract 2), nothing breaks.
 
 `farm.json` holds what must be the same on every server: protocol version, farmkit
 version, code version (section 11), limits (5.2), ordering (7.2), the import path of the
-worker class (`module:Class`, used to refuse a different class, and later by a command-line
-`run`, section 16), creation time and host.
+worker class (`module:Class`, used to refuse a different class) and its file (where `farmkit
+run` looks for it), creation time and host.
 A server whose farmkit or code differs is refused. Only the code version can change later
 (`run(new_version=True)`).
 
@@ -523,7 +537,7 @@ sequenceDiagram
 
 ### 9.2 Signals and stopping
 
-- `farm stop <folder>`: every server finishes its running units and exits (**drain**).
+- `farmkit stop <folder>`: every server finishes its running units and exits (**drain**).
   `--now`: running units are killed and released. `--server NAME`: only that one.
   `--wait`: return when they have stopped (not waiting for servers that went silent).
 - A stop request is a file; a server obeys requests written after it started (volume clock).
@@ -565,10 +579,10 @@ Farm(folder).check()                     # anywhere, no user code: prints the re
 Farm(folder).status()                    # the same as plain data
 Farm(folder).stop(now=False)
 Farm(folder).extend(more_rows)           # append rows (3.3)
-Farm(folder).reserve(units, "gpubox")    # computed elsewhere (10.4); returns what it got
-Farm(folder).reserved("gpubox")          # what it still holds
+Farm(folder).reserve(units, "box")    # computed elsewhere (10.4); returns what it got
+Farm(folder).reserved("box")          # what it still holds
 Farm(folder).adopt(units, Worker)        # validate, then mark done (results copied back)
-Farm(folder).release("gpubox")           # give back the rest
+Farm(folder).release("box")           # give back the rest (or only the units given)
 ```
 
 `run()` takes the per-server choices:
@@ -588,14 +602,27 @@ farm.run(Worker,
 
 ### 10.2 Command line
 
+`farmkit`, or `python -m farmkit`; `farmkit COMMAND --help` lists the options.
+
 ```
-python -m farmkit check <folder> [--running] [--failed]
-python -m farmkit stop  <folder> [--now] [--server NAME] [--wait]
+farmkit create  FOLDER --inputs FILE [options] -- COMMAND [ARG ...]
+farmkit create  FOLDER --inputs FILE [options] --worker FILE.py:Class [--arg KEY=VALUE ...]
+farmkit run     FOLDER [--workers N] [--only ROW ...] [--retry-failed] [--detach] ...
+farmkit check   FOLDER [--running] [--failed] [--json]
+farmkit stop    FOLDER [--now] [--server NAME] [--wait]
+farmkit extend  FOLDER --inputs FILE
+farmkit reserve FOLDER OWNER ITEM ...          release FOLDER OWNER [ITEM ...]
+farmkit adopt   FOLDER ITEM ... | --owner OWNER
 ```
 
-Only `check` and `stop` have a command line: they need nothing but the folder. Creating,
-running and extending a farm go through the Python API; their command line is future work
-(section 16).
+- **Inputs** come from a file: `.json` (a list, or `{row name: [items]}`), `.jsonl`, `.csv` (a dict
+  per line), or text with one item per line (also from standard input, `-`). For items that are
+  dicts, `--row-name`, `--group`, `--cost` and `--mem-gb` name the field to use.
+- **`run` finds the class by itself**: `farm.json` records its module and the path of its file.
+  If that is elsewhere on this server: `--worker`. `create --worker` also records the class's own
+  file as code to be checked (11); `--version-file` adds others.
+- `create` and `run` are separate, as only one server creates and all run.
+- Exit codes of `run`: 0 all finished, 1 something is left (also after a stop), 2 it could not start.
 
 ### 10.3 What `check` shows
 
@@ -651,7 +678,9 @@ Servers must run the same code, or results differ silently.
 
 ---
 
-## 12. Defaults *[starting values]*
+## 12. Defaults
+
+Chosen by judgement rather than measured: open to tuning.
 
 | Constant | Value |
 |---|---|
@@ -692,89 +721,61 @@ Servers must run the same code, or results differ silently.
 
 - Flat list: one item per simulation; `group` = mode and capacity; `mem_gb` = 32 or 90 by
   mode; `max_errors=1` (failures are deterministic and runs are long).
-- Worker: `run` removes the previous partial outputs, then runs the simulation script with
-  `subprocess` and returns its exit status as 0 or 1 (the ready-made command worker of 4.4
-  is future work). `report()`: kernels launched so far.
-- `validate`: the simulation's own "finished" marker exists.
-- `setup`: check that the simulator can load on this server (missing libraries); if it
-  raises, the server leaves.
-- A server with too little memory for the 90 GB simulations leaves them to others (7.1).
+- Worker: `run` removes the previous partial output, then runs the simulation script with
+  `subprocess` in the worker's process group, so that the simulator never outlives it. It
+  raises with the reason from the simulator's log if that failed, and `MemoryError` if the
+  simulator was killed: that is a death, tried again with fewer workers, not an error.
+  `report()`: kernels launched so far, counted in what the log gained since the last look.
+- `validate`: the simulation's own "finished" marker exists. `run` starts by looking at it too, so
+  the farm folder can be thrown away.
+- Whether the simulator can load on this server is checked before joining the farm.
 - Packing simulations for an offline machine: `reserve`, copy, run there, copy back,
   `adopt` (10.4). This needs a `validate`.
 - Adding capacities to a running campaign: `extend`.
 
 ---
 
-## 14. Build plan
+## 14. The code
 
-Layout: this folder is shaped as the future repository, so that moving it out is moving
-one folder.
+| Module | |
+|---|---|
+| `fs.py` | atomic files, owned folders, locks, the volume's clock (section 8, [reference](docs/fs.md)) |
+| `folder.py` | what is where in the farm's folder (section 6) |
+| `master.py` | one per server: scheduling, workers, stopping, signals (sections 7 to 9) |
+| `worker.py` | the worker process, and `FarmWorker` |
+| `auto.py`, `memory.py` | what units need in memory; what the machine has, and processes use (7.5) |
+| `bulk.py` | validating many items at once, in worker processes (5.3) |
+| `away.py` | units computed elsewhere: reserve, release, adopt (10.4) |
+| `version.py` | hashes of the code, and what differs (section 11) |
+| `check.py` | the progress report (10.3) |
+| `command.py` | workers that run a command per item (4.4) |
+| `farm.py`, `cli.py` | the API and the command line (section 10) |
 
-```
-farmkit/                 (the future repository)
-  DESIGN.md              this document
-  pyproject.toml         no dependencies; Python >= 3.10
-  farmkit/               the package
-    __init__.py          public API: Farm, FarmWorker, atomic_open
-    fs.py                atomic files, owned folders, locks, volume clock (section 8)
-    folder.py            farm folder layout: settings, inputs, done, claims, problems, stop
-    master.py            scheduling loop, worker handling, stop, signals
-    worker.py            worker process, FarmWorker, orphan watch
-    auto.py              what units need in memory: estimates and measurements
-    version.py           hashes of the code, and what differs
-    bulk.py              validating many items at once, in worker processes
-    away.py              units computed elsewhere: reserve, release, adopt
-    memory.py            free/total memory with cgroups, process-tree peaks, usable CPUs
-    check.py             progress report
-    cli.py               python -m farmkit check / stop
-  tests/                 standard-library unittest (pytest can run them too)
-  docs/                  API reference, one page per module (docs/fs.md)
-```
+How to test it: [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Tests: `python -m unittest -v` in this folder. They use a fresh folder under the system's
-temporary folder, or under `FARMKIT_TEST_DIR` if set: run them there on the real shared
-volume (NFS), where the guarantees of section 8 actually matter. Tests must not assume that
-the volume's clock is this machine's (a 27 min difference was seen on real servers), nor that
-file operations are fast: set ages with `set_age` and wait for events, not for fixed times.
-
-Milestones, each with tests before the next. **Done: 1, 2** (22 Dec 2026),
-**3, 4, 5** (23 Dec 2026; milestones 3 and 4 also verified on two real
-servers with `tests/two_servers.py`; 5 with simulated memory limits, and on one real
-machine), **6** (24 Dec 2026, on one machine).
-**7, first half**: a trace analysis (13.1) runs on farmkit, with output identical to its
-single-machine version, also with servers killed and frozen; not yet on real servers.
-
-1. `fs.py`: atomic files, owned folders, locks with heartbeat and takeover.
-2. One server, fixed workers, flat inputs: create, run, check, stop, detach, retries.
-3. Several servers: claims tied to server tokens, stale servers, takeover, stalls.
-   Tested with several masters on one machine (separate names) on a local folder.
-4. Rows: affinity, `previous`, order and start policies, `validate`, the done step.
-5. Automatic workers.
-6. `extend`, `reserve` / `release` / `adopt`, `revalidate`, `retry_failed`, code version.
-7. Port the two example uses (13.1, 13.2) and run them on real servers and the real
-   shared volume.
+What has been tried on real work: a trace analysis (13.1) and a simulation campaign (13.2) give the
+same results as without farmkit, also with servers killed and frozen, on one machine. Sharing work,
+rows and taking over were also run on two servers with a network volume
+(`tests/two_servers.py`). Automatic workers, `extend`, reservations and the version check have
+only been run on one machine so far.
 
 ---
 
-## 15. Decisions on the points left open (22 Dec 2026)
+## 15. Decisions
 
 | Point | Decision |
 |---|---|
 | Creation API | `Farm.create(...)`, a class method; no separate builder object. |
 | Minimum Python | 3.10. Raise it only for a concrete reason. |
 | Inputs format | One JSON file per generation: `create` writes the first, each `extend` one more (3.3). |
-| Done markers | One empty file per item (`done/<row>/<index>`): created atomically, no lock and no read-modify-write, so servers finishing items of the same row never contend. |
+| Done markers | One small file per item (`done/<row>/<index>`): created atomically, no lock and no read-modify-write, so servers finishing items of the same row never contend. |
 | Filters | By row name: `run(only=[...])` takes names or shell-style patterns (`bfs-*`). Row `tags` were dropped, as filters were their only use. |
 | `setup` arguments | JSON (`args.json`), so the folder is not Python-only by design. |
 | `validate` after each `run` | Yes: an item that returns 0 but does not validate is an error (5.3). `validate` is cheap by contract. |
 | Default number of workers | `"auto"`. |
-| Command line | `check` and `stop` only, for now (10.2). |
+| Command worker | No shell between farmkit and the command (4.4): safe with any item, and nothing to quote. |
+| Stopped early | `run` ends with 1 if anything is left, also after a normal stop: a script must not take it for finished. |
 
 ## 16. Future work
 
-- **Command-line `create`, `run`, `extend`.** `run` would import the worker class from the
-  import path recorded in `farm.json` (6.2); the open question is making that module
-  importable on every server. `create` needs a way to give inputs and settings on the
-  command line or in a file.
-- **Command worker** (4.4): a ready-made worker that runs one shell command per item.
 - **`Redo([items])`** from a done step (5.4), if a real case appears.

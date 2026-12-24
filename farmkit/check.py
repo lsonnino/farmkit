@@ -202,7 +202,7 @@ def report(st: dict, show_running: bool = False, show_failed: bool = False,
 
     failed = st['given_up']
     if failed:
-        out.append(f'\nGIVEN UP: {len(failed)} (run(retry_failed=True) tries them again)')
+        out.append(f'\nGIVEN UP: {len(failed)} (run with retry_failed tries them again)')
         for f in failed[: len(failed) if show_failed else max_list]:
             lines = [x for x in f['last'].strip().splitlines() if x.strip()] or ['?']
             unit = _unit(st, f['row'], f['index'])
@@ -212,7 +212,7 @@ def report(st: dict, show_running: bool = False, show_failed: bool = False,
             out.append(f'  ... {len(failed) - max_list} more')
     ready = any(r['step'] == 'waiting' and r['done'] == r['items'] for r in st['rows'])
     if (tot['pending'] or tot['retrying'] or ready) and not any(s['alive'] for s in servers.values()):
-        out.append('\nNothing is running: Farm(folder).run(Worker) continues.')
+        out.append('\nNothing is running: run() continues.')
     return '\n'.join(out)
 
 

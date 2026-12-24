@@ -11,6 +11,8 @@ import sys
 def _home(cls) -> str:
     """The folder of the module that defines the worker class: files are recorded relative to
     it, as the project may be somewhere else on another server."""
+    if cls.__module__.split('.')[0] == __package__:     # farmkit's own workers: installed anywhere
+        return os.sep
     path = getattr(sys.modules.get(cls.__module__), '__file__', None)
     return os.path.dirname(os.path.abspath(path)) if path else os.getcwd()
 

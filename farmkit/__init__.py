@@ -11,6 +11,8 @@
     farm.run(Worker)                # on every server: Farm('/shared/myfarm').run(Worker)
     Farm('/shared/myfarm').check()  # anywhere
 
+or, for commands, without any Python: see ``farmkit --help``.
+
 See DESIGN.md for the design, docs/ for the reference.
 """
 __version__ = '0.1.0.dev0'
@@ -20,7 +22,8 @@ from .fs import atomic_open                     # noqa: E402
 from .folder import Item, Row                   # noqa: E402
 from .worker import DoneRow, FarmWorker                  # noqa: E402
 from .away import Adopted                       # noqa: E402
+from .command import CheckedCommand, Command    # noqa: E402
 from .farm import Farm, RunResult               # noqa: E402
 
-__all__ = ['Adopted', 'DoneRow', 'Farm', 'FarmWorker', 'Item', 'Row', 'RunResult',
+__all__ = ['Adopted', 'CheckedCommand', 'Command', 'DoneRow', 'Farm', 'FarmWorker', 'Item', 'Row', 'RunResult',
            'atomic_open', '__version__', 'PROTOCOL']
