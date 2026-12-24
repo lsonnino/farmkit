@@ -140,14 +140,6 @@ class Basics(FarmTest):
         with self.assertRaises(TypeError):
             Farm.create(self.p('f4'), inputs=[1], worker=Local)
 
-    def test_later_milestones_say_so(self):
-        farm = self.create(self.items(1))
-        for kw in ({'revalidate': True}, {'new_version': True}):
-            with self.assertRaises(NotImplementedError):
-                farm.run(Echo, **kw)
-        with self.assertRaises(NotImplementedError):
-            farm.extend([1])
-
 
 class Failures(FarmTest):
     def test_errors_are_retried_then_given_up(self):

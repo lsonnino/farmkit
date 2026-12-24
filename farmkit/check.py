@@ -1,7 +1,9 @@
 """Progress of a farm, from its folder alone: no user code needed (DESIGN.md, 10.3)."""
 from __future__ import annotations
 
-from .folder import STEP, FarmFolder
+from concurrent.futures import ThreadPoolExecutor
+
+from .folder import READERS, STEP, FarmFolder
 
 SILENT_S = 90.0             # no heartbeat for this long: shown as "crashed?"
 
@@ -35,20 +37,29 @@ def status(folder: FarmFolder) -> dict:
         if s['alive']:
             for r in s['status'].get('running', []):
                 by_unit[(r['row'], r['index'])] = (n, r)
-    snap = folder.snapshot(folder.rows())
-    for row in folder.rows():
+    inputs = folder.rows()
+    snap = folder.snapshot(inputs)
+    claimed = [(row.id, i) for row in inputs for i in snap[row.id][1] - snap[row.id][0]]
+    with ThreadPoolExecutor(READERS) as pool:
+        owners = dict(zip(claimed, pool.map(lambda c: folder.claim_owner(*c), claimed)))
+    reserved = {}                                   # owner -> number of units
+    for row in inputs:
         done, claims, problems = snap[row.id]
         claims = claims - done
-        run_here = set()
+        run_here, away = set(), set()
         for i in claims:
-            o = folder.claim_owner(row.id, i)
-            if o and live.get(o.get('server')) == o.get('server_token'):
+            o = owners[row.id, i]
+            if o.get('reserved'):
+                away.add(i)
+                reserved[o['reserved']] = reserved.get(o['reserved'], 0) + 1
+            elif o and live.get(o.get('server')) == o.get('server_token'):
                 run_here.add(i)
                 srv, entry = by_unit.get((row.name, i), (o.get('server'), {}))
                 running.append({'row': row.name, 'index': _public(i), 'server': srv,
                                 'seconds': entry.get('seconds'), 'report': entry.get('report'), 'gb': entry.get('gb')})
-        gave_up = {i for i, p in problems.items() if i not in done and given_up(p)}
-        failing = {i for i, p in problems.items() if i not in done and i not in gave_up}
+        problems = {i: p for i, p in problems.items() if i not in done and i not in away}
+        gave_up = {i for i, p in problems.items() if given_up(p)}
+        failing = set(problems) - gave_up
         for i in sorted(gave_up):
             p = problems[i]
             failed.append({'row': row.name, 'index': _public(i), 'last': p.get('last', ''),
@@ -60,30 +71,33 @@ def status(folder: FarmFolder) -> dict:
         for x in (done, run_here, gave_up, failing):
             x.discard(STEP)                         # (the counts below are about items)
         g = groups.setdefault(row.group or '', dict.fromkeys(
-            ('total', 'done', 'running', 'pending', 'retrying', 'given_up', 'steps',
+            ('total', 'done', 'running', 'pending', 'retrying', 'given_up', 'reserved', 'steps',
              'steps_done', 'cost_left'), 0))
         n = len(row)
         g['steps'] += step
         g['steps_done'] += step and state == 'done'
         g['cost_left'] += sum(x.get('cost', 1.0) for i, x in enumerate(row.items)
-                              if i not in done and i not in gave_up)
+                              if i not in done and i not in gave_up and i not in away)
+        g['reserved'] += len(away)
         g['total'] += n
         g['done'] += len(done)
         g['running'] += len(run_here)
         g['given_up'] += len(gave_up)
         g['retrying'] += len(failing - run_here)
-        g['pending'] += n - len(done) - len(run_here) - len(gave_up) - len(failing - run_here)
+        g['pending'] += n - len(done) - len(run_here) - len(gave_up) - len(failing - run_here) \
+            - len(away)
         if len(done) < n or (step and state != 'done'):
             rows.append({'name': row.name, 'group': row.group, 'items': n, 'done': len(done),
-                         'running': len(run_here), 'given_up': len(gave_up),
+                         'running': len(run_here), 'given_up': len(gave_up), 'reserved': len(away),
                          'step': state if step else None})
     # units too large for every server running
     limits = [s['status'].get('limit_gb') for s in servers.values() if s['alive']]
     large = []
     if limits and None not in limits:
-        large = [{'row': row.name, 'index': i, 'mem_gb': x['mem_gb']} for row in folder.rows()
+        large = [{'row': row.name, 'index': i, 'mem_gb': x['mem_gb']} for row in inputs
                  for i, x in enumerate(row.items)
-                 if x.get('mem_gb', 0) > max(limits) and i not in snap[row.id][0]]
+                 if x.get('mem_gb', 0) > max(limits) and i not in snap[row.id][0]
+                 and not owners.get((row.id, i), {}).get('reserved')]
     # time left: time per cost of finished items (all servers) x the cost left / busy workers
     stats = {}
     for s in servers.values():
@@ -98,7 +112,8 @@ def status(folder: FarmFolder) -> dict:
         g['average_s'] = seconds / units if units else None
         g['left_s'] = g['cost_left'] * seconds / cost / busy if busy and cost else None
     return {'folder': folder.path, 'settings': settings, 'groups': groups, 'rows': rows,
-            'servers': servers, 'running': running, 'given_up': failed, 'too_large': large}
+            'servers': servers, 'running': running, 'given_up': failed, 'too_large': large,
+            'reserved': reserved}
 
 
 def _public(index: int):
@@ -176,6 +191,10 @@ def report(st: dict, show_running: bool = False, show_failed: bool = False,
                        f'{r["gb"]:.1f} GB' if r.get('gb') is not None else '-', r['report'] or ''))
         out += _table(rt)
 
+    if st['reserved']:
+        out.append('\nReserved, computed elsewhere (then adopt or release them)')
+        out += [f'  {owner}: {n} unit(s)' for owner, n in sorted(st['reserved'].items())]
+
     if st['too_large']:
         out.append(f'\nNEED A LARGER SERVER: {len(st["too_large"])}')
         out += [f'  {_unit(st, x["row"], x["index"])}: {x["mem_gb"]:.0f} GB'
@@ -191,7 +210,8 @@ def report(st: dict, show_running: bool = False, show_failed: bool = False,
             out.append(f'      details: {f["path"]}')
         if not show_failed and len(failed) > max_list:
             out.append(f'  ... {len(failed) - max_list} more')
-    if not finished and not any(s['alive'] for s in servers.values()):
+    ready = any(r['step'] == 'waiting' and r['done'] == r['items'] for r in st['rows'])
+    if (tot['pending'] or tot['retrying'] or ready) and not any(s['alive'] for s in servers.values()):
         out.append('\nNothing is running: Farm(folder).run(Worker) continues.')
     return '\n'.join(out)
 

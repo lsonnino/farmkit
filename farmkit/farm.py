@@ -1,7 +1,6 @@
 """The public API: Farm.create, run, stop, status, check (DESIGN.md, section 10)."""
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -13,12 +12,12 @@ import threading
 import time
 from dataclasses import dataclass
 
-from . import __version__, PROTOCOL, fs
+from . import __version__, PROTOCOL, away, version as code
 from .check import SILENT_S, report, status
 from .folder import LOGS, ROW_ORDERS, STARTS, FarmFolder, normalize_inputs, server_name
 from .master import Server, Timing
 from .memory import memory_gb, usable_cpus
-from .worker import check_worker_class, has_step, worker_class_name
+from .worker import FarmWorker, check_worker_class, has_step, worker_class_name
 
 log = logging.getLogger('farmkit')
 
@@ -34,10 +33,6 @@ class RunResult:
     log: str | None = None
 
 
-def _later(what: str, milestone: int):
-    raise NotImplementedError(f'{what} is not implemented yet (milestone {milestone}, DESIGN.md 14)')
-
-
 def _setup_logging():
     """Show farmkit's messages if the program has not configured logging itself."""
     if log.handlers or logging.getLogger().handlers:
@@ -49,19 +44,6 @@ def _setup_logging():
     log.addHandler(h)
     log.setLevel(logging.INFO)
     log.propagate = False
-
-
-def _version_record(files):
-    if not files:
-        return None
-    h = hashlib.sha256()
-    names = []
-    for f in files:
-        with open(f, 'rb') as fh:
-            data = fh.read()
-        names.append(os.path.abspath(f))
-        h.update(os.path.basename(f).encode() + b'\0' + data + b'\0')
-    return {'files': names, 'hash': h.hexdigest()[:16]}
 
 
 def _same_class(saved: str, given: str) -> bool:
@@ -98,8 +80,8 @@ class Farm:
                  dict {row name: [items]}. Everything is checked before anything is written.
         worker   the FarmWorker subclass that will run the items.
         args     JSON-serialisable keyword arguments for the worker's setup().
-        version  files whose content the results depend on (recorded; checked from
-                 milestone 6).
+        version  files the results depend on (relative paths start at the folder of the
+                 worker's module). Servers where they differ, or farmkit does, are refused.
         max_errors, max_deaths  failures of a unit before it is given up.
         row_order  which row first: "given", "smallest", "largest" (by total cost), or
                  "few_first" (short rows first, longest first; then the others, smallest
@@ -125,7 +107,7 @@ class Farm:
             'worker': worker_class_name(worker),
             'limits': {'max_errors': max_errors, 'max_deaths': max_deaths},
             'row_order': row_order, 'start': start, 'done_step': has_step(worker),
-            'version': _version_record(version),
+            'version': code.record(worker, version),
         }
         FarmFolder(folder).write_new(settings, args, rows)
         return cls(folder)
@@ -145,6 +127,10 @@ class Farm:
         name          this server's name (default: the host name); unique among servers.
         only          row names or shell-style patterns ("bfs-*"): only those, here.
         retry_failed  try again the units that were given up.
+        revalidate    first validate() every finished item, and compute again those that are
+                      not usable any more (not counted as errors), and their rows' done steps.
+        new_version   go on although the code changed since the last run. Only when no other
+                      server is running. What is finished stays (see revalidate).
         detach        run in the background, logging to <folder>/logs/; returns at once.
 
         Ctrl-C (or SIGTERM / SIGHUP): once = finish the running units and stop; twice = now."""
@@ -156,10 +142,8 @@ class Farm:
         if has_step(worker) != self.settings.get('done_step', False):
             raise TypeError(f'{given} {"has" if has_step(worker) else "does not have"} a done() '
                             f'method, unlike when this farm was created')
-        if revalidate:
-            _later('revalidate', 6)
-        if new_version:
-            _later('new_version', 6)
+        if revalidate and worker.validate is FarmWorker.validate:
+            raise ValueError(f'{given} has no validate(): nothing to revalidate with')
         margin = None
         if workers == 'auto':
             total = memory_gb()[1]
@@ -178,15 +162,13 @@ class Farm:
             only = [only]
         name = server_name(name)
         timing = Timing.of(_timing)
-        if detach:
-            return self._detach(worker, workers, margin, name, only, retry_failed, timing)
-        return self._run_here(worker, workers, margin, name, only, retry_failed, timing)
+        start = self._detach if detach else self._run_here
+        return start(worker, name, workers=workers, margin_gb=margin, only=only, timing=timing,
+                     retry_failed=retry_failed, revalidate=revalidate, new_version=new_version)
 
-    def _run_here(self, worker, workers, margin, name, only, retry_failed, timing,
-                  on_started=None) -> RunResult:
+    def _run_here(self, worker, name, on_started=None, **kw) -> RunResult:
         _setup_logging()
-        server = Server(self.folder, worker, name, workers, only=only,
-                        retry_failed=retry_failed, timing=timing, margin_gb=margin)
+        server = Server(self.folder, worker, name, **kw)
         server.on_started = on_started
         restore = {}
 
@@ -202,7 +184,7 @@ class Farm:
                 signal.signal(s, h)
         return RunResult(code, state, name, os.getpid())
 
-    def _detach(self, worker, workers, margin, name, only, retry_failed, timing) -> RunResult:
+    def _detach(self, worker, name, **kw) -> RunResult:
         """Double fork: the server runs in a new session, its output in a log file. Returns
         once it has started (or failed to)."""
         os.makedirs(self.folder.p(LOGS), exist_ok=True)
@@ -256,8 +238,7 @@ class Farm:
                 os.close(w)
             code = 1
             try:
-                code = self._run_here(worker, workers, margin, name, only, retry_failed, timing,
-                                      on_started=started).code
+                code = self._run_here(worker, name, on_started=started, **kw).code
             except BaseException as e:
                 import traceback
                 traceback.print_exc()
@@ -307,16 +288,35 @@ class Farm:
         print(text, file=file or sys.stdout, flush=True)
         return text
 
-    # -- later milestones ---------------------------------------------------------------- #
+    # -- more work, and work done elsewhere ----------------------------------------------- #
 
-    def extend(self, inputs):
-        _later('extend', 6)
+    def extend(self, inputs) -> list[str]:
+        """Add rows (any form create takes), also while servers are running: they pick them up
+        within half a minute or so. Rows already in the farm cannot change. Servers that
+        have finished do not come back: run() again. Returns the names of the new rows."""
+        return [r.name for r in self.folder.add_rows(inputs)]
 
-    def reserve(self, items, owner):
-        _later('reserve', 6)
+    def reserve(self, units, owner: str) -> list[tuple]:
+        """Keep units from being computed here, because ``owner`` (any name) does it on a
+        machine that cannot see the folder. ``units``: a list of row names, shell-style
+        patterns and (row name, index) pairs. Leaves out what is done, running or reserved by
+        others. Returns what the owner has got of them, as (row name, index) pairs."""
+        return away.reserve(self.folder, units, owner)
 
-    def release(self, owner):
-        _later('release', 6)
+    def reserved(self, owner: str | None = None) -> list[tuple]:
+        """The units reserved by ``owner`` (default: by anybody)."""
+        return [(row.name, i) for row, i, _o in away.reserved(self.folder, owner)]
 
-    def adopt(self, items, worker):
-        _later('adopt', 6)
+    def release(self, owner: str) -> list[tuple]:
+        """Give back what ``owner`` has reserved. Returns those units."""
+        return away.release(self.folder, owner)
+
+    def adopt(self, units, worker, workers: int = 4) -> away.Adopted:
+        """Take over results computed elsewhere and copied into place: validate() each unit, in
+        ``workers`` processes, and mark the usable ones done, reserved or not. The others stay
+        as they are. Done steps are left to the next run()."""
+        check_worker_class(worker)
+        if not _same_class(self.settings['worker'], worker_class_name(worker)):
+            raise TypeError(f'this farm was created with worker {self.settings["worker"]}, '
+                            f'not {worker_class_name(worker)}')
+        return away.adopt(self.folder, units, worker, workers)

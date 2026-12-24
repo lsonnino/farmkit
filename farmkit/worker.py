@@ -5,10 +5,12 @@ session (Ctrl-C in the terminal reaches the master only, which decides), calls t
 setup() once, then computes one unit at a time as the master sends them. If the master
 disappears, the worker kills its own process group, so nothing keeps running unclaimed.
 
-Messages, worker to master:   ('ready',) | ('setup_failed', text) | ('report', text)
+Messages, worker to master:   ('ready',) | ('setup_failed', text) | ('changed', text)
+                              | ('report', text) | ('validated', 'ok'/'bad'/'unknown', why)
                               | ('result', outcome, seconds, peak_gb, text, invalid)
            master to worker:  ('unit', row_name, index, value)
-                              | ('step', row_name, group, values, recheck_s) | None (go home)
+                              | ('step', row_name, group, values, recheck_s)
+                              | ('validate', row_name, index, value) | None (go home)
 outcome: 'done' (run returned 0, and validate True), 'error' (returned 1, anything else, or
 raised), 'full' (the disk is full: nobody's fault, not counted against the unit), 'invalid'
 (done step only: ``invalid`` lists the unusable items, [(index, why)]).
@@ -24,7 +26,7 @@ import time
 import traceback
 from dataclasses import dataclass
 
-from . import memory
+from . import memory, version as code
 
 EXIT_NO_MEMORY = 77         # a worker that hit MemoryError
 EXIT_SETUP = 78             # setup() failed
@@ -63,7 +65,8 @@ class FarmWorker:
     def validate(self, item) -> bool:
         """Optional: can the output of this finished item be used? Must be cheap, change
         nothing, and answer the same on every server. Called after each successful ``run``,
-        and on every item of a row before ``done``. An item found unusable is computed
+        on every item of a row before ``done``, and for run(revalidate=True) and adopt() at any
+        time, also after ``done``: if that removes the items' outputs, say True then. An item found unusable is computed
         again, and counts one error. Raising means unusable too, except for errors of the
         file system other than a missing file: those say nothing about the output."""
         return True
@@ -146,8 +149,10 @@ def _watch_master(master_pid: int) -> None:
             _exit(1)
 
 
-def worker_main(conn, cls, args: dict, master_pid: int, report_s: float = REPORT_S) -> None:
-    """Body of a worker process."""
+def worker_main(conn, cls, args: dict, master_pid: int, report_s: float = REPORT_S,
+                version: dict | None = None) -> None:
+    """Body of a worker process. ``version``: the farm's; the files may have changed since the
+    master started, and this process has just imported them."""
     os.setsid()                                 # own session and process group
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     with _suppress_reconfigure():
@@ -155,6 +160,10 @@ def worker_main(conn, cls, args: dict, master_pid: int, report_s: float = REPORT
     threading.Thread(target=_watch_master, args=(master_pid,), daemon=True,
                      name='farmkit-watch-master').start()
     try:
+        changed = code.differences(cls, version) if version else None
+        if changed:
+            conn.send(('changed', ', '.join(changed)))
+            _exit(EXIT_SETUP)
         _serve(conn, cls, args, report_s)
     except (EOFError, BrokenPipeError, ConnectionResetError):
         _exit(1)                                # the master is gone
@@ -245,6 +254,17 @@ def _serve(conn, cls, args, report_s):
             except Exception:
                 traceback.print_exc()
             return
+        if job[0] == 'validate':
+            _kind, row, index, value = job
+            w.unit = (row, index)
+            try:
+                why = _unusable(w, value)
+                state = 'bad' if why else 'ok'
+            except Exception as e:
+                state, why = 'unknown', f'validate() cannot tell: {type(e).__name__}: {e}'
+            w.unit = None
+            conn.send(('validated', state, why))
+            continue
         invalid = []
         memory.reset_peak()
         children = memory.children_peak_gb()

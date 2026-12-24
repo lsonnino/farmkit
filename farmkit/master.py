@@ -1,14 +1,14 @@
 """The master: one per server. Schedules units onto workers, never runs user code itself
 (DESIGN.md, sections 5, 7 and 9).
 
-Scope so far (milestones 2 to 5): a fixed or automatic number of workers, rows with affinity, order and
-start policies, validation and done steps, retries with limits, runs-alone for units that killed two workers, the
-leave rules, stop (drain / now), signals, and freeing the claims of servers that are gone.
+A fixed or automatic number of workers, rows with affinity, order and start policies, validation
+and done steps, retries with limits, runs-alone for units that killed two workers, the leave
+rules, stop (drain / now), signals, freeing the claims of servers that are gone, rows added
+meanwhile, units reserved for other machines, and the check that all servers run the same code.
 """
 from __future__ import annotations
 
 import errno
-import fnmatch
 import logging
 import multiprocessing as mp
 import os
@@ -19,9 +19,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from multiprocessing.connection import wait as mp_wait
 
-from . import fs, memory
+from . import fs, memory, version
 from .auto import Needs, key_of
-from .folder import SERVERS, STEP, FarmFolder, RowSpec
+from .bulk import validate_all
+from .folder import INPUTS, READERS, SERVERS, STEP, FarmFolder, RowSpec, matches
 from .worker import EXIT_NO_MEMORY, EXIT_SETUP, worker_main
 
 log = logging.getLogger('farmkit')
@@ -121,7 +122,7 @@ def _memory_like(code) -> bool:
 class Server:
     def __init__(self, folder: FarmFolder, worker_cls, name: str, workers: int,
                  only=None, retry_failed=False, timing: Timing | None = None,
-                 margin_gb: float | None = None):
+                 margin_gb: float | None = None, revalidate=False, new_version=False):
         """``margin_gb``: None for a fixed number of workers; else as many as the memory
         allows, at most ``workers``, leaving this much free."""
         self.folder = folder
@@ -130,6 +131,7 @@ class Server:
         self.asked = self.target = workers
         self.only = list(only) if only else None
         self.retry_failed = retry_failed
+        self.want_revalidate, self.new_version = revalidate, new_version
         self.t = timing or Timing()
         settings = folder.settings()
         self.max_errors = settings['limits']['max_errors']
@@ -138,11 +140,15 @@ class Server:
         self.start = settings.get('start', 'sequential')
         self.has_step = settings.get('done_step', False)
         self.args = folder.args()
+        self.version = settings['version']      # (check_version makes sure of it)
         self.lock = folder.server_lock(name, beat_s=self.t.beat_s, stale_s=self.t.stale_s)
         self.ctx = mp.get_context('spawn')
         self.workers: list[WorkerHandle] = []
         self.next_id = 0
         self.rows: list[RowSpec] = []
+        self.inputs = None              # all rows of the farm, as last read
+        self.away: set = set()          # (row id, index) of units reserved for other machines
+        self.ending = 'failures left'   # final state when something is left
         self.done: dict[str, set] = {}
         self.claimed: dict[str, set] = {}
         self.problems: dict[str, dict] = {}
@@ -189,13 +195,19 @@ class Server:
             self.since = fs.fs_now(self.folder.p(SERVERS))
             previous = fs.read_json(self.folder.p(SERVERS, f'{self.name}.json'), {})
             self.stats = previous.get('stats', {})
+            self.learn()
+            state = 'refused: the code differs'
+            self.check_version()
+            state = 'crashed'
             self._prepare()
             self.write_status('running')
             if self.on_started:
                 self.on_started()
+            if self.want_revalidate:
+                self.revalidate()
             rc = self._loop()
             state = (f'left: {self.failure}' if self.failure else
-                     'stopped' if self.stopping else 'finished' if rc == 0 else 'failures left')
+                     'stopped' if self.stopping else 'finished' if rc == 0 else self.ending)
         except KeyboardInterrupt:
             rc, state = 1, 'stopped'
         finally:
@@ -206,15 +218,34 @@ class Server:
         log.info('server %s: %s', self.name, state)
         return rc, state
 
+    def check_version(self) -> None:
+        """Refuse to work with other code than the farm's, or make this the farm's code
+        (new_version). This server has signed in before, and only one at a time gets here: so
+        either it sees the version another one has just recorded, or that one sees this server."""
+        with fs.DirLock(self.folder.p('version.lock'), what='the version check'):
+            settings = self.folder.settings()
+            self.version = settings['version']
+            changed = version.differences(self.cls, self.version)
+            if not changed:
+                return
+            what = f'the code is not the one of this farm (different: {", ".join(changed)})'
+            if not self.new_version:
+                raise RuntimeError(f'{what}. Use the same code on every server; or, if it was '
+                                   f'changed on purpose, stop them all and start one with new_version')
+            fs.see_changes(self.folder.p(SERVERS))
+            others = [n for n, s in self.folder.servers().items() if s['alive'] and n != self.name]
+            if others:
+                raise RuntimeError(f'{what}, and {", ".join(others)} may be computing with that: '
+                                   f'stop every server before going on with new code')
+            self.version = version.record(self.cls, self.version['files'])
+            self.folder.write_settings({**settings, 'version': self.version})
+        log.warning('WARNING: %s: going on with this one. What is finished is kept', what)
+
     def _prepare(self):
-        rows = self.folder.rows()
-        if self.only:
-            rows = [r for r in rows if any(fnmatch.fnmatchcase(r.name, pat) for pat in self.only)]
-            if not rows:
-                raise ValueError(f'no row matches only={self.only}')
-        self.rows = _order(rows, self.row_order)
-        self.learn()
         self.refresh()
+        rows = self.rows
+        if self.only and not rows:
+            raise ValueError(f'no row matches only={self.only}')
         if self.retry_failed:
             for row in rows:
                 for i, p in list(self.problems[row.id].items()):
@@ -228,17 +259,87 @@ class Server:
                  self.name, self.target, f' at most, leaving {self.margin:.1f} of '
                  f'{self.total_gb:.0f} GB free,' if self.auto else '', self.folder.path, len(rows), n_done, n_items)
 
+    def revalidate(self) -> None:
+        """Compute again the finished items that validate() refuses. Not counted as errors: it
+        was fine once, and this happens only once per run."""
+        units = [(row, i) for row in self.rows for i in sorted(self.done[row.id] - {STEP})]
+        log.info('validating %d finished items', len(units))
+        self.write_status('validating')
+        n = min(self.target, 4) if self.auto else self.target
+
+        def verdicts():
+            return zip(units, validate_all(self.cls, self.args, self.version,
+                                           [(r.name, i, r.items[i]['value']) for r, i in units], n,
+                                           self.asked_to_stop) or ())
+        found = list(verdicts())
+        for (row, i), (state, why) in found:
+            if state == 'unknown':
+                log.warning('WARNING: %s: %s; left as it is', _fmt_unit(row, i), why)
+        units = [unit for unit, (state, _why) in found if state == 'bad']
+        end = time.monotonic() + self.t.recheck_s       # (see worker._step: files show up late)
+        while units and time.monotonic() < end and not self.asked_to_stop():
+            time.sleep(0.2)
+        bad = {}
+        for (row, i), (state, why) in verdicts() if units and not self.stopping else ():
+            if state == 'bad':
+                bad.setdefault(row.id, (row, {}))[1][i] = why
+        self.keep_claims()                              # (it may have taken long)
+        for row, items in bad.values() if not self.stopping else ():
+            self.reopen(row, items)
+
+    def reopen(self, row: RowSpec, items: dict) -> None:
+        """Take back that items {index: why} are done, and with them their row's done step."""
+        step = None
+        if self.has_step:
+            step = self.folder.claim(row.id, STEP, self.name, self.lock.token)
+            if step is None:
+                log.info('%s: its done step is running on another server and validates it', row.name)
+                return
+            self.folder.clear_done(row.id, STEP)        # first: it was made from those items
+            self.done[row.id].discard(STEP)
+        for i, why in items.items():
+            token = self.folder.claim(row.id, i, self.name, self.lock.token)
+            if token:                                   # (else somebody is computing it already)
+                self.folder.clear_done(row.id, i)
+                self.folder.unclaim(row.id, i, token)
+                log.warning('WARNING: %s: %s; computing it again', _fmt_unit(row, i), why)
+            self.done[row.id].discard(i)
+        if step:
+            self.folder.unclaim(row.id, STEP, step)
+
+    def asked_to_stop(self) -> bool:
+        if self.signals or self.due('stop', self.t.stop_s):
+            self.check_stop()
+        return bool(self.stopping)
+
     # -- what is where --------------------------------------------------------------------- #
+
+    def add_rows(self) -> None:
+        """Take in the rows added since we last looked (at first: all)."""
+        rows = self.folder.rows()
+        if rows is self.inputs:
+            return
+        known = {r.id for r in self.rows}
+        new = [r for r in rows[len(self.inputs or ()):] if r.id not in known
+               and (not self.only or any(matches(r.name, pat) for pat in self.only))]
+        if self.inputs is not None and new:
+            log.info('%d row(s) were added to the farm', len(new))
+        self.inputs = rows
+        self.rows = _order(self.rows + new, self.row_order)
+        for r in new:
+            self.done[r.id], self.claimed[r.id], self.problems[r.id] = set(), set(), {}
 
     def refresh(self, max_age: float = 0.0) -> None:
         """Re-read done markers, claims and problems (what the other servers did)."""
         if self.refreshed is not None and time.monotonic() - self.refreshed < max_age:
             return
+        self.add_rows()
         # A finished row stays finished: no need to look at it again.
         rows = [r for r in self.rows if len(self.done.get(r.id, ())) < len(r) + self.has_step]
         for rid, (done, claims, problems) in self.folder.snapshot(rows).items():
             # (not merged with what we knew: a done step may have found items unusable)
             self.done[rid], self.claimed[rid], self.problems[rid] = done, claims, problems
+        self.away = {(rid, i) for rid, i in self.away if i in self.claimed[rid]}
         self.refreshed = time.monotonic()
 
     def given_up(self, problem: dict) -> bool:
@@ -572,19 +673,38 @@ class Server:
             self.waiting = False
             return None
         mine = self.mine()
-        others = [(row, i) for row in self.rows for i in self.claimed[row.id]
-                  if i not in self.done[row.id] and (row.id, i) not in mine]
+
+        def elsewhere():
+            return [(row, i) for row in self.rows for i in self.claimed[row.id]
+                    if i not in self.done[row.id] and (row.id, i) not in mine]
+        if elsewhere() and self.due('abandoned_idle', self.t.idle_refresh_s):
+            self.free_abandoned()               # (also tells which are only reserved)
+            if self.has_any_free():
+                return None
+        reserved = [(row, i) for row, i in elsewhere() if (row.id, i) in self.away]
+        others = [(row, i) for row, i in elsewhere() if (row.id, i) not in self.away]
         if others:
             if not self.waiting:
                 log.info('nothing left to start: waiting in case another server fails '
                          '(%d unit(s) running elsewhere; stop or Ctrl-C to leave)', len(others))
                 self.waiting = True
-            if self.due('abandoned_idle', self.t.idle_refresh_s):
-                self.free_abandoned()
             time.sleep(0.2)
             return None
+        # Before leaving, make sure of what we may know from a while ago.
+        fs.see_changes(self.folder.p(INPUTS))
+        if self.folder.rows() is not self.inputs:
+            self.refresh()
+            return None
+        if reserved:
+            with ThreadPoolExecutor(READERS) as pool:
+                owners = list(pool.map(lambda u: self.folder.claim_owner(u[0].id, u[1]), reserved))
+            if not all(o.get('reserved') for o in owners):
+                self.away.clear()
+                self.last.pop('abandoned_idle', None)
+                self.refresh()
+                return None
         failed = [(row, i) for row in self.rows for i, p in self.problems[row.id].items()
-                  if self.given_up(p) and i not in self.done[row.id]]
+                  if self.given_up(p) and i not in self.done[row.id] and (row.id, i) not in self.away]
         if failed:
             log.info('finished, except for %d unit(s) given up (see check; retry with '
                      'run(retry_failed=True))', len(failed))
@@ -594,12 +714,17 @@ class Server:
             log.info('finished, except for rows left alone after %d failures in a row: %s',
                      ROW_AFTER, ', '.join(left))
         large = [_fmt_unit(row, i) for row in self.rows for i in range(len(row))
-                 if i not in self.done[row.id] and self.too_large(row, i)
+                 if i not in self.done[row.id] and self.too_large(row, i) and (row.id, i) not in self.away
                  and not self.given_up(self.problems[row.id].get(i, {}))]
         if large:
             log.info('finished, except for %d unit(s) that need a server with more memory: %s',
                      len(large), ', '.join(large[:10]) + (' ...' if len(large) > 10 else ''))
-        if failed or left or large:
+        if reserved:
+            log.info('finished, except for %d unit(s) reserved by %s (then adopt() or release(), '
+                     'and run() again)', len(reserved), ', '.join(sorted({o['reserved'] for o in owners})))
+        if failed or left or large or reserved:
+            if not (failed or left or large):
+                self.ending = 'reserved units left'
             return 1
         log.info('all units are finished')
         return 0
@@ -752,7 +877,8 @@ class Server:
     def start_worker(self, plan=None) -> None:
         parent, child = self.ctx.Pipe()
         proc = self.ctx.Process(target=worker_main, name=f'farmkit-worker-{self.next_id}',
-                                args=(child, self.cls, self.args, os.getpid(), self.t.report_s))
+                                args=(child, self.cls, self.args, os.getpid(), self.t.report_s,
+                                      self.version))
         proc.start()
         child.close()
         self.workers.append(WorkerHandle(self.next_id, proc, parent, plan=plan))
@@ -789,10 +915,14 @@ class Server:
         mine = self.mine()
         for row in self.rows:
             for i in sorted(self.claimed[row.id]):
-                if (row.id, i) in mine or i in self.done[row.id]:
+                if (row.id, i) in mine or i in self.done[row.id] or (row.id, i) in self.away:
+                    continue
+                owner = self.folder.claim_owner(row.id, i)
+                if owner.get('reserved'):
+                    self.away.add((row.id, i))
                     continue
                 token, dead = self.folder.claim_is_dead(row.id, i, idle_token=self.lock.token,
-                                                       stale_s=self.t.stale_s)
+                                                       stale_s=self.t.stale_s, owner=owner)
                 if dead and self.folder.unclaim(row.id, i, token):
                     self.claimed[row.id].discard(i)
                     log.info('took over %s from a server that is gone', _fmt_unit(row, i))
@@ -828,6 +958,8 @@ class Server:
             w.ready, w.plan, w.idle_since, self.bad_starts = True, None, time.monotonic(), 0
         elif kind == 'report':
             w.report = msg[1]
+        elif kind == 'changed':
+            self.leave(f'the code changed since this server started ({msg[1]})')
         elif kind == 'setup_failed':
             self.leave(f'setup() failed on this server: {_last_line(msg[1])}')
             log.error('setup() traceback:\n%s', msg[1].rstrip())

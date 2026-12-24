@@ -4,9 +4,10 @@
       farm.json                      settings fixed at create
       args.json                      arguments of FarmWorker.setup()
       inputs/0001.json ...           input generations, append-only
+      create.lock/, extend.lock/, version.lock/   held for a moment while those change
       servers/<server>.lock/         a running server (owned folder, heartbeat)
       servers/<server>.json          what it is doing, for check
-      claims/<row>/<index>/          one owned folder per unit being computed
+      claims/<row>/<index>/          one owned folder per unit being computed, or reserved
       done/<row>/<index>             finished items (small JSON: seconds, server, time)
       <any>/<row>/row                the same records for the row's done step
       problems/<row>/<index>.json    deaths and errors of a unit
@@ -19,6 +20,7 @@ Nothing here runs user code: check and stop need only this module.
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import hashlib
 import json
 import math
@@ -117,6 +119,11 @@ def row_id(name: str) -> str:
     return f'{safe}-{short_hash(name, 8)}'
 
 
+def matches(name: str, pattern: str) -> bool:
+    """Whether a row's name is this one, or fits a shell-style pattern."""
+    return name == pattern or fnmatch.fnmatchcase(name, pattern)
+
+
 def unit_name(index: int) -> str:
     return 'row' if index == STEP else f'{index:06d}'
 
@@ -175,6 +182,9 @@ def normalize_inputs(inputs, generation: int = 1, taken: set | None = None) -> l
             raise TypeError(f'row {i}: the name must be a non-empty string, not {row.name!r}')
         if row.group is not None and not isinstance(row.group, str):
             raise TypeError(f'row {name!r}: the group must be a string')
+        if name in (taken or ()):
+            raise ValueError(f'the farm already has a row {name!r}: rows cannot change, only be '
+                             f'added (under another name)')
         if name in names:
             raise ValueError(f'two rows are named {name!r}' + (
                 ' (rows without a name are named by a hash of their items: are two of them '
@@ -226,16 +236,33 @@ class FarmFolder:
             'rows': [{'name': r.name, 'group': r.group, 'items': list(r.items)} for r in rows]},
             indent=None)
 
+    def write_settings(self, settings: dict) -> None:
+        fs.write_json(self.p(FARM), settings)
+
+    def add_rows(self, inputs) -> list[RowSpec]:
+        """Append a generation of inputs. Running servers find it when they look again."""
+        with fs.DirLock(self.p('extend.lock'), what=f'the inputs of {self.path}'):
+            fs.see_changes(self.p(INPUTS))
+            old = self.rows()
+            n = 1 + max(r.generation for r in old)
+            rows = normalize_inputs(inputs, n, {r.name for r in old})
+            self._write_generation(n, rows)
+        return rows
+
     def rows(self) -> list[RowSpec]:
-        """All rows, generation by generation, in the order given."""
+        """All rows, generation by generation, in the order given. The same list, and the same
+        objects, as before unless there are new ones."""
         try:
             files = sorted(f for f in os.listdir(self.p(INPUTS)) if re.fullmatch(r'\d{4,}\.json', f))
         except FileNotFoundError:
             files = []
-        if self._rows and self._rows[0] == files:
-            return self._rows[1]
-        rows = []
-        for f in files:
+        known, rows = self._rows or ([], [])
+        if known == files and rows:
+            return rows
+        if files[:len(known)] != known:
+            raise OSError(f'inputs are missing from {self.p(INPUTS)}')
+        rows = list(rows)
+        for f in files[len(known):]:
             data = fs.read_json(self.p(INPUTS, f))
             if data is None:
                 raise OSError(f'cannot read {self.p(INPUTS, f)}')
@@ -244,6 +271,22 @@ class FarmFolder:
                                     tuple(r['items']), data['generation']))
         self._rows = (files, rows)
         return rows
+
+    def units(self, which) -> list[tuple[RowSpec, int]]:
+        """The items meant by a list of row names, shell-style patterns, and (row name, index)
+        pairs. Refuses what is not in the farm."""
+        out = {}
+        for x in [which] if isinstance(which, str) else which:
+            if isinstance(x, str):
+                found = [(r, i) for r in self.rows() if matches(r.name, x) for i in range(len(r))]
+            elif isinstance(x, (tuple, list)) and len(x) == 2 and type(x[1]) is int:
+                found = [(r, x[1]) for r in self.rows() if r.name == x[0] and 0 <= x[1] < len(r)]
+            else:
+                raise TypeError(f'give row names, patterns or (row name, index) pairs, not {x!r}')
+            if not found:
+                raise ValueError(f'the farm has no {x!r}')
+            out.update({(r.id, i): (r, i) for r, i in found})
+        return list(out.values())
 
     # -- done ---------------------------------------------------------------------------- #
 
@@ -282,14 +325,17 @@ class FarmFolder:
         return fs.read_owner(self.claim_path(rid, index))
 
     def claim_is_dead(self, rid: str, index: int, idle_token: str | None = None,
-                      stale_s: float = fs.STALE_S):
+                      stale_s: float = fs.STALE_S, owner: dict | None = None):
         """``(claim token, dead)``. A claim is worth what its server's lock is worth: dead
         when that lock is stale, gone, or held under another token (the server restarted).
         ``idle_token``: the caller's own server token, for its claims that no worker of its
-        holds (left behind when an error interrupted it)."""
-        o = self.claim_owner(rid, index)
+        holds (left behind when an error interrupted it). ``owner``: its record, if just read.
+        A reserved unit (away.py) has no server: never dead."""
+        o = owner or self.claim_owner(rid, index)
         if not o:
             return None, False                  # released meanwhile
+        if o.get('reserved'):
+            return o.get('token'), False
         if idle_token is not None and o.get('server_token') == idle_token:
             return o.get('token'), True
         lock = self.p(SERVERS, f"{o.get('server', '?')}.lock")
