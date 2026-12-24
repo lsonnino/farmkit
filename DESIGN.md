@@ -650,8 +650,9 @@ Servers must run the same code, or results differ silently.
   granularities are computed in one pass inside `run` (one crash loses all of them).
 - `validate`: the kernel's checkpoint loads, its log file exists, it replayed something.
 - `done`: export the benchmark's results.
-- To spread a benchmark with few kernels over more workers, the project can make rows of
-  (benchmark, granularity) instead, at the cost of one pass per granularity.
+- To spread a benchmark with few but long kernels over more workers, the project can make rows
+  of (benchmark, granularity) instead, at the cost of one pass per granularity. Not worth it for
+  short ones: every pass repeats the replay, about twice the work in all.
 - Order: `few_first`; start: `spread`.
 
 ### 13.2 Simulation campaign (independent items, commands)
