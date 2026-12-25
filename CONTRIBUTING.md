@@ -48,6 +48,9 @@ Each prints `VERDICT: OK` if every unit was computed exactly once and both took 
 
 1. Set `__version__` in `farmkit/__init__.py`: the package takes it from there.
 2. Run the tests, also as above.
-3. `rm -rf dist && python -m build && twine check --strict dist/* && twine upload dist/*`
-   (`pip install build twine` first; what is on PyPI can't be replaced, only followed by a new version)
-4. Tag the commit.
+3. Merge into `main`, then publish a release on GitHub with a new tag, such as `v0.1.0`. That starts
+   `.github/workflows/publish.yml`, which runs the tests, builds the package and uploads it to PyPI.
+
+What is on PyPI can't be replaced, only followed by a new version. PyPI accepts the upload because the
+workflow is registered there as a trusted publisher of farmkit (workflow `publish.yml`, environment
+`pypi`): there is no token to keep.
