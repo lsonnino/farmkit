@@ -199,6 +199,11 @@ class Elsewhere(RowsTest):
         with self.assertRaisesRegex(ValueError, 'no validate'):
             echo.adopt(['1'], Echo)
 
+    def test_needs_a_worker(self):
+        farm = self.create({'a': 1})
+        with self.assertRaisesRegex(ValueError, '>= 1'):    # (it waited forever)
+            farm.adopt(['a'], Rows, workers=0)
+
     def test_cannot_tell_is_not_adopted(self):
         farm = self.create({'a': 1}, switches={'validate': 'oserror'})
         self.assertIn('cannot tell', farm.adopt(['a'], Rows).refused['a', 0])

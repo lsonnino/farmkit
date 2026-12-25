@@ -49,7 +49,7 @@ Works on the farm with this server until nothing is left, or it is stopped. Retu
 | `detach` | run in the background and return at once |
 
 Called from the main thread, it handles Ctrl-C, SIGTERM and SIGHUP: once to finish the running
-items and stop, twice to stop now.
+items and stop, twice to stop now. Under `nohup`, SIGHUP stays ignored.
 
 **`RunResult`**: `code` (0: everything is finished; 1: something is left), `state` (the reason, as
 text), `server`, `pid`, and `log` (with `detach`, the path of the log).

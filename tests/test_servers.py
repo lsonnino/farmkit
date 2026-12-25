@@ -3,6 +3,7 @@ the stale limit is shortened so that a frozen server is given up within seconds.
 import os
 import random
 import signal
+import threading
 import time
 import unittest
 from unittest import mock
@@ -279,6 +280,30 @@ class Volume(FolderTest):
         s.t.refresh_s = 0
         s.free_abandoned()                              # the claim was still ours
         self.assertEqual(s.kind(row, 0), 'now')
+
+    def test_unit_being_recorded_is_not_computed_again(self):
+        farm = Farm.create(self.p('farm'), {'r': [1, 2]}, Echo)
+        f, s = farm.folder, Server(farm.folder, Echo, 's1', 1, timing=Timing.of(FAST))
+        s.lock.acquire()
+        self.addCleanup(s.lock.release)
+        s.refresh()
+        row, go, real = s.rows[0], threading.Event(), f.mark_done
+        token = s.take(row, 0)
+        w = mock.Mock(unit=(row, 0, token), alone=False, peak=0.0)
+
+        def slow(*args, **info):                        # a busy volume
+            go.wait(30)
+            real(*args, **info)
+        with mock.patch.object(f, 'mark_done', side_effect=slow):
+            s.on_result(w, 'done', 1.0, None, '')
+            s.t.refresh_s = 0
+            s.free_abandoned()
+            self.assertIsNone(s.kind(row, 0))
+            self.assertEqual(f.claim_owner(row.id, 0).get('token'), token)
+            go.set()
+            s.settle(wait=True)
+        s.refresh()
+        self.assertEqual((s.done[row.id], s.claimed[row.id]), ({0}, set()))
 
     def test_claim_made_just_before_an_error_is_kept(self):
         f, s = self.make(1)

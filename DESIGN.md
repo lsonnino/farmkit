@@ -111,7 +111,8 @@ on every server and survive restarts.
 - An item is identified by `(row name, index in the row)`. Since rows never change (3.3),
   this is stable.
 - On disk, a row's folder name is the name made file-safe, plus a short hash of the exact
-  name, so that two names cannot collide after sanitising.
+  name, for names that look alike after sanitising. If that is taken by an earlier row all the
+  same (likely among 100 000 long names with a common beginning), the hash gets longer.
 
 ### 3.5 Metadata
 
@@ -541,7 +542,8 @@ sequenceDiagram
   `--now`: running units are killed and released. `--server NAME`: only that one.
   `--wait`: return when they have stopped (not waiting for servers that went silent).
 - A stop request is a file; a server obeys requests written after it started (volume clock).
-- Ctrl-C (or SIGTERM / SIGHUP) on a master: once = drain, twice = now.
+- Ctrl-C (or SIGTERM / SIGHUP) on a master: once = drain, twice = now. Under `nohup`, SIGHUP
+  stays ignored.
 
 ### 9.3 Children and orphans
 
@@ -551,7 +553,7 @@ sequenceDiagram
   kills its own group and exits, so no unit keeps running unclaimed.
 - Whenever a worker exits, for any reason (sent home, master gone, setup failed, out of
   memory), it first kills the other processes of its group: children that `run()` left
-  behind do not outlive it.
+  behind do not outlive it. If it was killed itself, the master does so, before it frees the unit.
 
 ### 9.4 Detached servers
 

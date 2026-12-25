@@ -182,6 +182,8 @@ class Farm:
             server.signals += 1
         if threading.current_thread() is threading.main_thread():
             for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                if s == signal.SIGHUP and signal.getsignal(s) == signal.SIG_IGN:
+                    continue                    # started with nohup: go on when the terminal closes
                 restore[s] = signal.signal(s, on_signal)
         try:
             code, state = server.run()
@@ -326,4 +328,6 @@ class Farm:
         if not _same_class(self.settings['worker'], worker_class_name(worker)):
             raise TypeError(f'this farm was created with worker {self.settings["worker"]}, '
                             f'not {worker_class_name(worker)}')
+        if isinstance(workers, bool) or not (isinstance(workers, int) and workers >= 1):
+            raise ValueError(f'the number of workers must be >= 1, not {workers!r}')
         return away.adopt(self.folder, units, worker, workers)

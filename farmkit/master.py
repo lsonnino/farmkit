@@ -339,6 +339,11 @@ class Server:
         for rid, (done, claims, problems) in self.folder.snapshot(rows).items():
             # (not merged with what we knew: a done step may have found items unusable)
             self.done[rid], self.claimed[rid], self.problems[rid] = done, claims, problems
+        # What is still being recorded is done, although the folder does not say so yet: taken for
+        # an idle claim of ours, it would be freed and computed again. (settle: if that fails)
+        for row, i, _future in self.recording:
+            self.done[row.id].add(i)
+            self.claimed[row.id].discard(i)
         self.away = {(rid, i) for rid, i in self.away if i in self.claimed[rid]}
         self.refreshed = time.monotonic()
 
@@ -781,7 +786,7 @@ class Server:
         w.last, w.plan, w.peak, w.key, self.held = None, None, 0.0, key_of(row, index), None
         job = ('step', row.name, row.group, [x['value'] for x in row.items],
                self.t.recheck_s) if index == STEP \
-            else ('unit', row.name, index, row.items[index]['value'])
+            else ('unit', row.name, index, row.items[index]['value'], row.id)
         try:
             w.conn.send(job)
         except OSError:
@@ -897,11 +902,12 @@ class Server:
             self.kill(w)
 
     def kill(self, w: WorkerHandle) -> None:
-        if w.proc.is_alive():
-            try:
-                os.killpg(w.proc.pid, signal.SIGKILL)   # its whole group (own session)
-            except OSError:
-                w.proc.kill()
+        """End a worker with its whole process group (it has its own session). Also for one that
+        died by itself: what it had started may still be running."""
+        try:
+            os.killpg(w.proc.pid, signal.SIGKILL)
+        except OSError:
+            w.proc.kill()                   # (does nothing if it is dead)
         w.proc.join()
 
     def kill_busy(self, why: str) -> None:
@@ -940,7 +946,9 @@ class Server:
             by[w.conn] = w
             by[w.proc.sentinel] = w
         ready = mp_wait(list(by), timeout=0.5)
-        for w in {id(by[x]): by[x] for x in ready}.values():
+        # Ask every worker: a process forked by run() keeps both ends open after its worker died.
+        gone = [w for w in self.workers if not w.proc.is_alive()]
+        for w in {id(w): w for w in [by[x] for x in ready] + gone}.values():
             if w not in self.workers:
                 continue
             dead = not w.proc.is_alive()
@@ -1027,6 +1035,7 @@ class Server:
 
     def on_death(self, w: WorkerHandle) -> None:
         self.workers.remove(w)
+        self.kill(w)                            # what it started, before its unit is free again
         code = w.proc.exitcode
         if code == EXIT_SETUP:
             return                              # (reported by its setup_failed message)
@@ -1102,8 +1111,9 @@ class Server:
                     w.conn.send(None)
                 except OSError:
                     pass
+        end = time.monotonic() + 10             # for all together: they may still be in setup()
         for w in self.workers:
-            w.proc.join(timeout=10)
+            w.proc.join(timeout=max(0.0, end - time.monotonic()))
             if w.proc.is_alive():
                 self.kill(w)
         self.workers = []

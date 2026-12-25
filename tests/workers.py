@@ -7,6 +7,9 @@ Each item is a dict; keys select a behaviour, so one class covers many test case
   fail     return 1;   raise: raise an exception;   bad: return something not 0/1
   die      kill own process (SIGKILL);   oom: raise MemoryError
   until    fail / die only while this file does not exist (to test retries succeeding)
+  forked   the same with a forked process, which inherits the worker's connections
+  say      report these texts at once, one after the other
+  pool     square these numbers in a process pool, with a method of this worker
   child    start a child process that sleeps (to test that it dies with the worker)
   pids     append this worker's pid to this file at the start
   append   append the item's id to this file at the start
@@ -16,6 +19,7 @@ Each item is a dict; keys select a behaviour, so one class covers many test case
   touch    create this file (to let a later retry of another item succeed)
 """
 import json
+import multiprocessing as mp
 import os
 import signal
 import subprocess
@@ -31,7 +35,11 @@ class Echo(FarmWorker):
         self.args = args
         if args.get('setup_fails'):
             raise RuntimeError('setup refuses to start')
+        time.sleep(args.get('setup_sleeps', 0))
         self.setups = 1
+
+    def square(self, x):
+        return x ** 2
 
     def run(self, item):
         cond = item.get('until') is None or not os.path.exists(item['until'])
@@ -39,6 +47,16 @@ class Echo(FarmWorker):
             p = subprocess.Popen(['sleep', '600'])
             with open(item['child'], 'w') as f:
                 f.write(str(p.pid))
+        if item.get('forked') and cond:
+            p = mp.get_context('fork').Process(target=time.sleep, args=(600,))
+            p.start()
+            with open(item['forked'], 'w') as f:
+                f.write(str(p.pid))
+        for text in item.get('say', ()):
+            self.report(text)
+        if item.get('pool'):
+            with mp.get_context('spawn').Pool(1) as pool:
+                assert pool.map(self.square, item['pool']) == [x ** 2 for x in item['pool']]
         for key, text in (('pids', os.getpid()), ('append', item['id'])):
             if item.get(key):
                 with open(item[key], 'a') as f:
@@ -151,7 +169,9 @@ class Rows(FarmWorker):
             if self.sw.get('step') == 'fail':
                 return 1
         with atomic_open(os.path.join(self.base, f'export-{row.name}')) as f:
-            f.write(' '.join(open(self.path(x)).read() for x in row.items))
+            for i, x in enumerate(row.items):
+                with open(self.path(x)) as part:
+                    f.write(' ' * (i > 0) + part.read())
         return 0
 
 

@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from farmkit import CheckedCommand, Command, Farm, fs
+from farmkit.cli import read_inputs
 from farmkit.command import fill
 from tests.helpers import FolderTest
 from tests.test_run import FAST
@@ -113,6 +114,28 @@ class Commands(CliTest):
         self.assertIn('3 items in 2 rows', text)
         self.cli('run', self.p('f2'), '--workers', 1)
         self.assertEqual(self.read('log').splitlines(), ['1', '2', '[3, "x"]'])
+
+    def test_files_as_spreadsheets_write_them(self):
+        self.write('jobs.csv', '\ufeffname,size\r\nx,"1\n2"\r\n')
+        self.write('list.txt', '\ufeffa\r\nb\r\n')
+        self.write('list.json', '\ufeff["a"]')
+        self.assertEqual(read_inputs(self.p('jobs.csv')), [{'name': 'x', 'size': '1\n2'}])
+        self.assertEqual(read_inputs(self.p('list.txt')), ['a', 'b'])
+        self.assertEqual(read_inputs(self.p('list.json')), ['a'])
+
+    def test_table_with_missing_or_extra_fields(self):
+        for line in ('b', 'b,2,3'):
+            self.write('jobs.csv', f'name,size\na,1\n{line}\n')
+            self.assertIn('line 3 does not have the 2 fields', self.cli(
+                'create', self.farm, '--inputs', 'jobs.csv', '--', 'echo', '{size}', rc=2))
+        self.assertFalse(os.path.exists(self.farm))
+
+    def test_volume_error_says_nothing_about_the_output(self):
+        w = CheckedCommand()
+        w.setup(['true'], creates=self.p('{}'))
+        self.assertIs(w.validate('missing'), False)
+        with mock.patch('os.stat', side_effect=OSError(5, 'no answer')), self.assertRaises(OSError):
+            w.validate('x')
 
     def test_refused_before_anything_is_written(self):
         self.write('l.txt', 'a\n')

@@ -8,7 +8,7 @@ disappears, the worker kills its own process group, so nothing keeps running unc
 Messages, worker to master:   ('ready',) | ('setup_failed', text) | ('changed', text)
                               | ('report', text) | ('validated', 'ok'/'bad'/'unknown', why)
                               | ('result', outcome, seconds, peak_gb, text, invalid)
-           master to worker:  ('unit', row_name, index, value)
+           master to worker:  ('unit', row_name, index, value, row_id)
                               | ('step', row_name, group, values, recheck_s)
                               | ('validate', row_name, index, value) | None (go home)
 outcome: 'done' (run returned 0, and validate True), 'error' (returned 1, anything else, or
@@ -17,6 +17,7 @@ raised), 'full' (the disk is full: nobody's fault, not counted against the unit)
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import signal
@@ -55,6 +56,14 @@ class FarmWorker:
     unit = None
     previous = None
     farm_folder = None
+    _farmkit_row = None         # folder name of the row of ``unit`` (FarmFolder.rows)
+
+    def __getstate__(self):
+        """Without the connection to the master, so that run() can hand ``self`` to processes
+        of its own (e.g. ``pool.map(self.part, ...)``). report() does nothing there."""
+        state = self.__dict__.copy()
+        state.pop('_farmkit_report', None)
+        return state
 
     def setup(self, **args):
         """Called once, after the worker process starts, with the farm's ``args``. Build
@@ -229,6 +238,46 @@ def _step(w: FarmWorker, row: DoneRow, recheck_s: float = 0.0):
     return *_outcome('done', w.done(row)), []
 
 
+class _Reports:
+    """Sends what report() says at most every ``every`` seconds. A text that comes too early is
+    held back and sent when its time has come, unless a later one replaces it. The lock is
+    needed because a connection must not be written to by two threads at once."""
+
+    def __init__(self, conn, every: float):
+        self.conn, self.every = conn, every
+        self.lock = threading.Lock()
+        self.sent = 0.0                         # when the last one was sent (time.monotonic())
+        self.held = self.timer = None
+
+    def report(self, text: str) -> None:
+        with self.lock:
+            wait = self.sent + self.every - time.monotonic()
+            self.held = text
+            if wait <= 0:
+                self._send()
+            elif self.timer is None:
+                self.timer = threading.Timer(wait, self._late)
+                self.timer.daemon = True
+                self.timer.start()
+
+    def result(self, *msg) -> None:
+        """The end of a unit, after its last report."""
+        with self.lock:
+            self._send()
+            self.conn.send(('result', *msg))
+
+    def _late(self) -> None:
+        with self.lock, contextlib.suppress(OSError):   # (the master is gone: see _watch_master)
+            self.timer = None
+            self._send()
+
+    def _send(self) -> None:
+        if self.held is not None:
+            text, self.held = self.held, None
+            self.conn.send(('report', text))
+            self.sent = time.monotonic()
+
+
 def _serve(conn, cls, args, report_s, folder):
     w = cls()
     w.farm_folder = folder
@@ -238,16 +287,8 @@ def _serve(conn, cls, args, report_s, folder):
         conn.send(('setup_failed', traceback.format_exc()[-4000:]))
         _exit(EXIT_SETUP)
 
-    last = [0.0, None]                          # time of the last report sent, pending text
-
-    def send_report(text):
-        now = time.monotonic()
-        if now - last[0] >= report_s:
-            conn.send(('report', text))
-            last[0], last[1] = now, None
-        else:
-            last[1] = text
-    w._farmkit_report = send_report
+    reports = _Reports(conn, report_s)
+    w._farmkit_report = reports.report
     conn.send(('ready',))
 
     while True:
@@ -279,7 +320,7 @@ def _serve(conn, cls, args, report_s, folder):
                 w.unit = (row, None)
                 outcome, text, invalid = _step(w, DoneRow(row, group, values), recheck_s)
             else:
-                _kind, row, index, value = job
+                _kind, row, index, value, w._farmkit_row = job
                 w.unit = (row, index)
                 outcome, text = _outcome('run', w.run(value))
                 if outcome == 'done':
@@ -293,12 +334,9 @@ def _serve(conn, cls, args, report_s, folder):
             outcome = 'full' if _disk_full(e) else 'error'
             text = traceback.format_exc()
         seconds = time.monotonic() - t
-        if last[1] is not None:                 # the latest report, held back by the throttle
-            conn.send(('report', last[1]))
-            last[1] = None
         w.previous = w.unit if outcome == 'done' and job[0] == 'unit' else None
         w.unit = None
         peak, ended = memory.peak_gb() or 0.0, memory.children_peak_gb()
         if ended > children:                    # a program run() started, larger than any before
             peak = max(peak, ended)
-        conn.send(('result', outcome, seconds, peak, text[-4000:], invalid))
+        reports.result(outcome, seconds, peak, text[-4000:], invalid)
