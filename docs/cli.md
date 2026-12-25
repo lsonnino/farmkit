@@ -31,7 +31,7 @@ Writes the farm; nothing runs yet. Refused if the folder holds a farm already.
 |---|---|
 | `FILE.json` | a list of values, or `{"row name": [items], ...}` |
 | `FILE.jsonl` | one JSON value per line |
-| `FILE.csv` | one dict per line, with the fields of the header (all texts) |
+| `FILE.csv` | one dict per line, with the fields of the header (all texts). Refused if a line has more or fewer |
 | any other file | one text per line; empty lines are skipped |
 | `-` | standard input, as text |
 

@@ -300,6 +300,48 @@ class Stopping(FarmTest):
         proc.join(90)
 
 
+    def test_last_of_several_quick_reports_shows(self):
+        farm = self.create([dict(id='r', say=['one', 'two', 'three'], pause=600)])
+        proc, _res = self.serve(workers=1)
+        try:
+            self.wait_for(lambda: [r['report'] for r in farm.status()['running']] == ['three'],
+                          timeout=30, what='the last report')
+        finally:
+            farm.stop(now=True)
+            proc.join(60)
+
+    def test_hangup_stops_it_unless_started_with_nohup(self):
+        for nohup, code in ((False, 1), (True, 0)):
+            with self.subTest(nohup=nohup):
+                self.farm_dir, go = self.p(f'farm-{nohup}'), self.p(f'go-{nohup}')
+                farm = self.create(self.items(2, wait=go))
+                old = signal.signal(signal.SIGHUP, signal.SIG_IGN if nohup else signal.SIG_DFL)
+                try:
+                    proc, res = self.serve(workers=1)       # (inherits what is ignored)
+                finally:
+                    signal.signal(signal.SIGHUP, old)
+                self.wait_for(lambda: farm.status()['groups']['']['running'] == 1, what='1 running')
+                os.kill(proc.pid, signal.SIGHUP)
+                time.sleep(1)
+                open(go, 'w').close()
+                proc.join(60)
+                self.assertEqual(fs.read_json(res)['code'], code)
+
+    def test_stop_now_does_not_wait_for_each_worker_in_setup(self):
+        farm = self.create(self.items(4), args={'setup_sleeps': 600})
+        proc, _res = self.serve(workers=4)
+        self.wait_for(lambda: any(s['status'].get('workers') == 4 for s in farm.status()['servers'].values()),
+                      what='4 workers')
+        start = time.monotonic()
+        farm.stop(now=True)
+        proc.join(60)
+        self.assertLess(time.monotonic() - start, 25)       # 10 s for all, not for each
+
+    def test_run_can_use_a_process_pool_with_its_own_methods(self):
+        farm = self.create([dict(id='p', pool=[1, 2, 3], say=['x'], out=self.out)], max_errors=1)
+        self.assertEqual(farm.run(Echo, workers=1, _timing=FAST).code, 0, self.problem('p'))
+
+
 class Crashes(FarmTest):
     def test_killed_master_takes_its_workers_and_their_children(self):
         child_file = self.p('child.pid')
@@ -319,6 +361,19 @@ class Crashes(FarmTest):
         with open(child_file) as f:
             child = int(f.read())
         self.wait_for(lambda: not fs.pid_alive(child), timeout=60, what='the child to die')
+
+    def test_children_of_a_killed_worker_die_before_its_unit_is_tried_again(self):
+        for kind in ('child', 'forked'):            # (forked: it also hides the worker's death)
+            with self.subTest(kind):
+                self.farm_dir, pid, ok = self.p(kind), self.p(kind + '.pid'), self.p(kind + '.ok')
+                farm = self.create([{'id': kind, 'die': True, 'until': ok, kind: pid}], max_deaths=1)
+                start = time.monotonic()
+                self.assertEqual(farm.run(Echo, workers=1, _timing=FAST).code, 1)
+                self.assertLess(time.monotonic() - start, 60)       # the child sleeps for 600 s
+                self.assertEqual(self.problem(kind)['deaths'], 1)
+                with open(pid) as f:
+                    child = int(f.read())
+                self.wait_for(lambda: not fs.pid_alive(child), timeout=10, what='the child to die')
 
     def test_restart_after_a_crash_takes_over(self):
         go = self.p('go')

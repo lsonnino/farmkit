@@ -21,7 +21,7 @@ import shutil
 import signal
 import subprocess
 
-from .folder import row_id, unit_name
+from .folder import unit_name
 from .worker import FarmWorker
 
 FIELD = re.compile(r'\{\{(\w*)\}\}|\{(\w*)\}')
@@ -71,7 +71,7 @@ class Command(FarmWorker):
 
     def run(self, item):
         row, index = self.unit
-        log = os.path.join(self.farm_folder, 'output', row_id(row), unit_name(index) + '.log')
+        log = os.path.join(self.farm_folder, 'output', self._farmkit_row, unit_name(index) + '.log')
         os.makedirs(os.path.dirname(log), exist_ok=True)
         env = dict(os.environ, FARMKIT_ITEM=json.dumps(item), FARMKIT_ROW=row, FARMKIT_INDEX=str(index))
         with open(log, 'wb') as out:
@@ -97,4 +97,8 @@ class CheckedCommand(Command):
     {} and {key} as in the command) exists. With it, revalidate and adopt work."""
 
     def validate(self, item):
-        return os.path.exists(os.path.join(self.cwd or '', fill(self.creates, item)))
+        try:                                # (not os.path.exists: False also if the volume fails)
+            os.stat(os.path.join(self.cwd or '', fill(self.creates, item)))
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return True

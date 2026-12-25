@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import importlib
+import io
 import json
 import os
 import re
@@ -26,15 +27,26 @@ def read_inputs(path: str):
     per line)."""
     try:
         with (open(0, closefd=False) if path == '-' else open(path, newline='')) as f:
-            kind = os.path.splitext(path)[1].lower()
-            if kind == '.json':
-                return json.load(f)
-            if kind == '.csv':
-                return [dict(x) for x in csv.DictReader(f, strict=True)]
-            lines = [x.rstrip('\r\n') for x in f if x.strip()]
+            text = f.read().removeprefix('\ufeff')      # (a mark that Excel and others put first)
+        kind = os.path.splitext(path)[1].lower()
+        if kind == '.json':
+            return json.loads(text)
+        if kind == '.csv':
+            return read_csv(text)
+        lines = [x.rstrip('\r\n') for x in io.StringIO(text, newline='') if x.strip()]
         return [json.loads(x) for x in lines] if kind == '.jsonl' else lines
     except (OSError, ValueError, csv.Error) as e:
         raise Stop(f'cannot read the inputs from {path}: {e}') from None
+
+
+def read_csv(text: str) -> list[dict]:
+    table, out = csv.DictReader(io.StringIO(text, newline=''), strict=True), []
+    for x in table:
+        if None in x or None in x.values():     # (how DictReader marks too many and too few)
+            raise ValueError(f'line {table.line_num} does not have the {len(table.fieldnames)} fields '
+                             f'of the header')
+        out.append(x)
+    return out
 
 
 def with_metadata(inputs, a):

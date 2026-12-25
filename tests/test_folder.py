@@ -1,9 +1,10 @@
 """Tests of farmkit.folder: inputs, identity, records in the farm folder."""
 import os
+import tempfile
 import time
 import unittest
 
-from farmkit import fs
+from farmkit import Command, Farm, fs
 from farmkit.folder import (FarmFolder, Item, Row, default_name, normalize_inputs, row_id,
                             server_name)
 from tests.helpers import FolderTest
@@ -71,6 +72,24 @@ class Inputs(unittest.TestCase):
             self.assertRegex(i, r'^[A-Za-z0-9._-]+$')
             self.assertFalse(i.startswith('.'))
             self.assertLessEqual(len(i), 100)
+
+    def test_rows_whose_short_hashes_are_equal(self):
+        names = ['/shared/projects/measurements/2026/station-kanagawa/raw/session-0001/recording/'
+                 f'part-{n}.dat' for n in ('0021072', '0183463')]
+        self.assertEqual(row_id(names[0]), row_id(names[1]))
+        with tempfile.TemporaryDirectory() as d:
+            farm = Farm.create(d, [names[0], 'x'], Command, args={'command': ['echo', '{}']})
+            farm.extend([names[1]])
+            ids = [r.id for r in farm.folder.rows()]
+            self.assertEqual(ids[:2], [row_id(names[0]), row_id('x')])      # as ever
+            self.assertEqual(len(set(ids)), 3)
+            self.assertEqual([r.id for r in Farm(d).folder.rows()], ids)    # the same elsewhere
+            self.assertEqual(farm.run(Command, workers=1).code, 0)
+            logs = []
+            for i in ids:
+                with open(os.path.join(d, 'output', i, '000000.log')) as f:
+                    logs.append(f.read().strip())
+            self.assertEqual(logs, [names[0], 'x', names[1]])
 
     def test_server_names(self):
         self.assertEqual(server_name('gpu box/1'), 'gpu_box_1')

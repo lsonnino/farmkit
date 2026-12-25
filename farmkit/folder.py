@@ -77,7 +77,7 @@ class Row:
 class RowSpec:
     """A row as stored in the folder."""
     name: str
-    id: str                         # file-safe, collision-free (row_id)
+    id: str                         # file-safe; unique in what FarmFolder.rows() returns
     group: str | None
     items: tuple                    # of dicts: value, cost, mem_gb
     generation: int = 1
@@ -112,11 +112,13 @@ def default_name(values: list) -> str:
     return short_hash(canonical(values))
 
 
-def row_id(name: str) -> str:
-    """A row's folder name: its name made file-safe, plus a hash of the exact name, so that
-    two names that look alike after cleaning cannot collide."""
+def row_id(name: str, taken=()) -> str:
+    """A row's folder name: its name made file-safe, plus a hash of the exact name, for names
+    that look alike after cleaning. The hash is short: among 100 000 names that differ only after
+    80 characters, two are likely to share it. ``taken``: the ids of the rows before this one; if
+    it is among them, it gets a longer hash."""
     safe = re.sub(r'[^A-Za-z0-9._-]+', '_', name).strip('._')[:80] or 'row'
-    return f'{safe}-{short_hash(name, 8)}'
+    return next(x for n in (8, 16, 32, 64) if (x := f'{safe}-{short_hash(name, n)}') not in taken)
 
 
 def matches(name: str, pattern: str) -> bool:
@@ -262,13 +264,16 @@ class FarmFolder:
         if files[:len(known)] != known:
             raise OSError(f'inputs are missing from {self.p(INPUTS)}')
         rows = list(rows)
+        ids = {r.id for r in rows}
         for f in files[len(known):]:
             data = fs.read_json(self.p(INPUTS, f))
             if data is None:
                 raise OSError(f'cannot read {self.p(INPUTS, f)}')
             for r in data['rows']:
-                rows.append(RowSpec(r['name'], row_id(r['name']), r.get('group'),
+                # (the same on every server: all read the same rows in the same order)
+                rows.append(RowSpec(r['name'], row_id(r['name'], ids), r.get('group'),
                                     tuple(r['items']), data['generation']))
+                ids.add(rows[-1].id)
         self._rows = (files, rows)
         return rows
 
