@@ -90,10 +90,4 @@ Run `python squares.py` on every server, at any time, as often as you like.
 - **Tasks of milliseconds**: every item costs some file operations on the shared folder. Put
   many into one item, so that it takes seconds or more.
 
-## Status
-
-Young, and used so far for its author's own work: trace analyses and simulation campaigns.
-Tested on Python 3.10, 3.12 and 3.14. Sharing work and taking over from dead servers were also
-verified on two servers over a network volume; what was added since, on one machine.
-
 Copyright 2026 Lorenzo Sonnino. Licensed under the [Apache License 2.0](LICENSE).
