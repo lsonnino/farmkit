@@ -15,6 +15,7 @@ from farmkit.cli import parser
 from tests.helpers import FolderTest
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = 'https://github.com/lsonnino/farmkit/blob/main/'    # the README's links are full: PyPI shows it too
 PAGES = ('README.md', 'CONTRIBUTING.md', 'DESIGN.md', 'docs/guide.md', 'docs/cli.md', 'docs/api.md')
 
 
@@ -84,10 +85,13 @@ class Complete(unittest.TestCase):
             return {re.sub(r'[^\w\- ]', '', h.lower()).replace(' ', '-') for h in heads}
         for name in PAGES:
             for link in re.findall(r'\]\(([^)]+)\)', page(name)):
-                if link.startswith('http'):
+                if link.startswith('http') and not link.startswith(REPO):
                     continue
-                path, _, anchor = link.partition('#')
-                target = os.path.normpath(os.path.join(os.path.dirname(name), path)) if path else name
+                if name == 'README.md':
+                    self.assertTrue(link.startswith((REPO, '#')), f'{link}: does not work on PyPI')
+                path, _, anchor = link.removeprefix(REPO).partition('#')
+                home = '' if link.startswith(REPO) else os.path.dirname(name)
+                target = os.path.normpath(os.path.join(home, path)) if path else name
                 self.assertTrue(os.path.exists(os.path.join(HERE, target)), f'{name}: {link}')
                 if anchor:
                     self.assertIn(anchor, anchors(page(target)), f'{name}: {link}')

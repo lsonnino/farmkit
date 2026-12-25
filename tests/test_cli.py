@@ -147,7 +147,7 @@ class Commands(CliTest):
             time.sleep(0.1)
         self.assertIn('S', self.cli('check', self.farm, '--running'))
         self.assertIn('stopped: S', self.cli('stop', self.farm, '--now', '--wait'))
-        self.assertFalse(os.path.exists(f'/proc/{self.read("pid").strip()}'))
+        self.assertFalse(fs.pid_alive(self.read('pid')))      # (in a container, it can stay a zombie)
         self.assertIn('no server', self.cli('stop', self.farm))
         self.assertIn('is not running', self.cli('stop', self.farm, '--server', 'S', rc=2))
 

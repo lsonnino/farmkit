@@ -48,5 +48,6 @@ Each prints `VERDICT: OK` if every unit was computed exactly once and both took 
 
 1. Set `__version__` in `farmkit/__init__.py`: the package takes it from there.
 2. Run the tests, also as above.
-3. `python -m build && twine check dist/* && twine upload dist/*`
+3. `rm -rf dist && python -m build && twine check --strict dist/* && twine upload dist/*`
+   (`pip install build twine` first; what is on PyPI can't be replaced, only followed by a new version)
 4. Tag the commit.

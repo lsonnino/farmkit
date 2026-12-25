@@ -76,11 +76,11 @@ Run `python squares.py` on every server, at any time, as often as you like.
 
 ## Documentation
 
-- [User guide](docs/guide.md): how it works, writing workers, what happens when things fail
-- [Command line](docs/cli.md)
-- [Python API](docs/api.md)
-- For developers: [contributing](CONTRIBUTING.md), [design](DESIGN.md), and the
-  [file-system layer](docs/fs.md)
+- [User guide](https://github.com/lsonnino/farmkit/blob/main/docs/guide.md): how it works, writing workers, what happens when things fail
+- [Command line](https://github.com/lsonnino/farmkit/blob/main/docs/cli.md)
+- [Python API](https://github.com/lsonnino/farmkit/blob/main/docs/api.md)
+- For developers: [contributing](https://github.com/lsonnino/farmkit/blob/main/CONTRIBUTING.md), [design](https://github.com/lsonnino/farmkit/blob/main/DESIGN.md), and the
+  [file-system layer](https://github.com/lsonnino/farmkit/blob/main/docs/fs.md)
 
 ## When to use something else
 
@@ -93,7 +93,7 @@ Run `python squares.py` on every server, at any time, as often as you like.
 ## Status
 
 Young, and used so far for its author's own work: trace analyses and simulation campaigns.
-Tested on Python 3.10, 3.12 and 3.14. Sharing work and taking over from dead servers were also
+Tested on Python 3.10 to 3.14. Sharing work and taking over from dead servers were also
 verified on two servers over a network volume; what was added since, on one machine.
 
-Copyright 2026 Lorenzo Sonnino. Licensed under the [Apache License 2.0](LICENSE).
+Copyright 2026 Lorenzo Sonnino. Licensed under the [Apache License 2.0](https://github.com/lsonnino/farmkit/blob/main/LICENSE).
