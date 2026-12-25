@@ -15,7 +15,7 @@ or, for commands, without any Python: see ``farmkit --help``.
 
 See DESIGN.md for the design, docs/ for the reference.
 """
-__version__ = '0.1.0.dev0'
+__version__ = '0.1.0'
 PROTOCOL = 3        # version of the folder layout and claim rules; servers must agree
 
 from .fs import atomic_open                     # noqa: E402

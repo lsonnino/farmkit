@@ -76,11 +76,11 @@ Run `python squares.py` on every server, at any time, as often as you like.
 
 ## Documentation
 
-- [User guide](docs/guide.md): how it works, writing workers, what happens when things fail
-- [Command line](docs/cli.md)
-- [Python API](docs/api.md)
-- For developers: [contributing](CONTRIBUTING.md), [design](DESIGN.md), and the
-  [file-system layer](docs/fs.md)
+- [User guide](https://github.com/lsonnino/farmkit/blob/main/docs/guide.md): how it works, writing workers, what happens when things fail
+- [Command line](https://github.com/lsonnino/farmkit/blob/main/docs/cli.md)
+- [Python API](https://github.com/lsonnino/farmkit/blob/main/docs/api.md)
+- For developers: [contributing](https://github.com/lsonnino/farmkit/blob/main/CONTRIBUTING.md), [design](https://github.com/lsonnino/farmkit/blob/main/DESIGN.md), and the
+  [file-system layer](https://github.com/lsonnino/farmkit/blob/main/docs/fs.md)
 
 ## When to use something else
 
@@ -90,4 +90,4 @@ Run `python squares.py` on every server, at any time, as often as you like.
 - **Tasks of milliseconds**: every item costs some file operations on the shared folder. Put
   many into one item, so that it takes seconds or more.
 
-Copyright 2026 Lorenzo Sonnino. Licensed under the [Apache License 2.0](LICENSE).
+Copyright 2026 Lorenzo Sonnino. Licensed under the [Apache License 2.0](https://github.com/lsonnino/farmkit/blob/main/LICENSE).

@@ -19,9 +19,19 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: System :: Distributed Computing",
 ]
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/lsonnino/farmkit"
+Documentation = "https://github.com/lsonnino/farmkit/blob/main/docs/guide.md"
+Issues = "https://github.com/lsonnino/farmkit/issues"
 
 [project.scripts]
 farmkit = "farmkit.cli:main"
